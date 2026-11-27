@@ -154,6 +154,50 @@ public sealed class PositionEncodingTests : IDisposable
     }
 
     [Fact]
+    public void FormattingProducesUtf16EditsOnTheUnsavedRequestSnapshot()
+    {
+        var converter = new PositionEncodingConverter();
+        var uri = FileUri(Path.Combine(_root, "format.frag"));
+        converter.ProcessClientMessage(DidOpen(uri, "// before\r\n😀x=1;\r\n// after"));
+        converter.ProcessClientMessage(Request(21, "textDocument/rangeFormatting", uri));
+        var response = JObject.Parse("""
+            {"id":21,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":3,"character":8}},
+              "newText":"// before\r\n😀x = 1;\r\n// after"}]}
+            """);
+
+        converter.ProcessServerMessage(response);
+
+        var edit = response["result"]!.Single();
+        Assert.Equal(1, (int)edit.SelectToken("range.start.line")!);
+        Assert.Equal(3, (int)edit.SelectToken("range.start.character")!);
+        Assert.Equal(1, (int)edit.SelectToken("range.end.line")!);
+        Assert.Equal(4, (int)edit.SelectToken("range.end.character")!);
+        Assert.Equal(" = ", (string?)edit["newText"]);
+    }
+
+    [Theory]
+    [InlineData("a😀b", "a😁b", 0, 1, 0, 3, "😁")]
+    [InlineData("a\r\nb", "a\nb", 0, 1, 1, 0, "\n")]
+    [InlineData("a\nb", "a\r\nb", 0, 1, 1, 0, "\r\n")]
+    public void FormattingKeepsSurrogatePairsAndLineBreaksIntact(string original, string formatted,
+        int startLine, int startColumn, int endLine, int endColumn, string replacement)
+    {
+        var converter = new PositionEncodingConverter();
+        var uri = FileUri(Path.Combine(_root, "boundaries.frag"));
+        converter.ProcessClientMessage(DidOpen(uri, original));
+        converter.ProcessClientMessage(Request(22, "textDocument/formatting", uri));
+        var response = JObject.Parse("""{"id":22,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":1}}}]}""");
+        response["result"]![0]!["newText"] = formatted;
+
+        converter.ProcessServerMessage(response);
+
+        var edit = response["result"]!.Single();
+        Assert.Equal((startLine, startColumn), ((int)edit.SelectToken("range.start.line")!, (int)edit.SelectToken("range.start.character")!));
+        Assert.Equal((endLine, endColumn), ((int)edit.SelectToken("range.end.line")!, (int)edit.SelectToken("range.end.character")!));
+        Assert.Equal(replacement, (string?)edit["newText"]);
+    }
+
+    [Fact]
     public void FoldingRangesConvertOptionalCharacterFields()
     {
         var converter = new PositionEncodingConverter();

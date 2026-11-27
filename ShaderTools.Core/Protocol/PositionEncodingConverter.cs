@@ -336,6 +336,12 @@ namespace ShaderTools.Core.Protocol
                     break;
                 case "textDocument/formatting":
                 case "textDocument/rangeFormatting":
+                    if (result is JArray edits && text != null)
+                    {
+                        ConvertTextEdits(edits, text);
+                        FormattingEdits.TrimWholeDocumentEdit(edits, text);
+                    }
+                    break;
                 case "textDocument/onTypeFormatting":
                     ConvertTextEdits(result as JArray, text);
                     break;

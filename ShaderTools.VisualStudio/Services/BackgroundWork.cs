@@ -42,7 +42,8 @@ namespace ShaderTools.VisualStudio.Services
             }
 
             Lifetime.Cancel();
-            Factory.Run(Tasks.JoinTillEmptyAsync);
+            // The waiter must stay outside Tasks, or it will wait for itself during VS shutdown.
+            ThreadHelper.JoinableTaskFactory.Run(Tasks.JoinTillEmptyAsync);
         }
     }
 }

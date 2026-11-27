@@ -194,7 +194,7 @@
         {
           "comment": "function/method calls",
           "name": "meta.function.call.glsl",
-          "begin": "((?!([buid]?vec|mat|float|double|uint|int|bool)([1-4][1-4]?)?)[a-zA-Z_][a-zA-Z0-9_]*)(?=[\\s]*\\()",
+          "begin": "\\b((?!(?:[iu]64vec[2-4]|u?int64_t|(?:[buid]?vec|mat|float|double|uint|int|bool)(?:[1-4][1-4]?)?)\\b)[a-zA-Z_][a-zA-Z0-9_]*)(?=[\\s]*\\()",
           "beginCaptures": {
             "1": {
               "name": "entity.name.function.glsl"
@@ -340,12 +340,12 @@
         {
           "comment": "scalar Types",
           "name": "storage.type.glsl",
-          "match": "\\b(bool|int|uint|float|double)\\b"
+          "match": "\\b(bool|int|uint|float|double|u?int64_t)\\b"
         },
         {
           "comment": "vector/matrix types",
           "name": "storage.type.glsl",
-          "match": "\\b([biud]?(vec|mat)[1-4](x[1-4])?)\\b"
+          "match": "\\b([biud]?(vec|mat)[1-4](x[1-4])?|[iu]64vec[2-4])\\b"
         },
         {
           "comment": "legacy sampler type",

@@ -38,6 +38,31 @@ public sealed class HighlightingTests
     }
 
     [Fact]
+    public void RecognizesExplicit64BitGlslDeclarationsAndLocalReferences()
+    {
+        const string shader = """
+            #version 450
+            #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+            void main() {
+                uint64_t counter = 7ul;
+                int64_t signedValue = int64_t(counter);
+                u64vec2 pair = u64vec2(counter);
+                i64vec4 signedPair = i64vec4(signedValue);
+                float u64vec2Value = 1.0;
+            }
+            """;
+
+        var tokens = Classified(shader);
+        AssertKinds(tokens, "uint64_t", ShaderTokenKind.Keyword);
+        AssertKinds(tokens, "int64_t", ShaderTokenKind.Keyword, ShaderTokenKind.Keyword);
+        AssertKinds(tokens, "counter", ShaderTokenKind.LocalVariable, ShaderTokenKind.LocalVariable, ShaderTokenKind.LocalVariable);
+        AssertKinds(tokens, "signedValue", ShaderTokenKind.LocalVariable, ShaderTokenKind.LocalVariable);
+        AssertKinds(tokens, "u64vec2", ShaderTokenKind.Type, ShaderTokenKind.Type);
+        AssertKinds(tokens, "i64vec4", ShaderTokenKind.Type, ShaderTokenKind.Type);
+        AssertKinds(tokens, "u64vec2Value", ShaderTokenKind.LocalVariable);
+    }
+
+    [Fact]
     public void ClassifiesCompactLayoutShaderAndBuiltinGlobal()
     {
         const string shader = "layout(location=0)in vec3 aPos;void main(){gl_Position=vec4(aPos,1.0);}";

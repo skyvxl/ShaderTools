@@ -512,6 +512,25 @@ function isProcessAlive(pid) {
   }
 }
 
+async function assertProjectServersExited(connection) {
+  assert.ok(connection.serverPids.size > 0, "the bridge did not report starting a project server");
+  const bridgePid = connection.child.pid;
+  assert.ok(Number.isInteger(bridgePid) && bridgePid > 0);
+  const script = `
+$ErrorActionPreference = 'Stop'
+$deadline = [DateTime]::UtcNow.AddSeconds(3)
+do {
+  $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${bridgePid}")
+  if ($children.Count -eq 0) { exit 0 }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+Write-Output ('Surviving project server PIDs: ' + ($children.ProcessId -join ', '))
+exit 1`;
+  const result = await runChildProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+    {}, 10_000, "project server shutdown check");
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+}
+
 const options = parseArguments(process.argv.slice(2));
 if (!existsSync(options.server)) throw new Error(`Server executable not found: ${options.server}`);
 if (!options.serverOnly && !existsSync(options.bridge)) throw new Error(`Bridge executable not found: ${options.bridge}`);
@@ -1227,6 +1246,7 @@ async function main() {
       throw new SkipTest("clang-format was not found in PATH or a known Visual Studio LLVM directory");
     }
     assert.equal(initializeCapabilities.documentFormattingProvider, true, "server did not advertise formatting with clang-format available");
+    writeFileSync(path.join(shaderDirectory, ".clang-format"), "BasedOnStyle: LLVM\nIndentWidth: 2\nAllowShortFunctionsOnASingleLine: None\n");
     const formattingPath = path.join(shaderDirectory, "format me.frag.glsl");
     const formattingText = "#version 450\nvoid main(){vec4 value=vec4(1.0);}\n";
     writeFileSync(formattingPath, formattingText);
@@ -1236,8 +1256,43 @@ async function main() {
       options: { tabSize: 4, insertSpaces: true },
     });
     assert.ok(Array.isArray(edits) && edits.length > 0, "formatting returned no edits");
-    assert.notEqual(edits[0].newText, formattingText, "formatting did not change deliberately unformatted text");
-    assert.match(edits[0].newText, /void main\(\) \{/);
+    if (options.serverOnly) {
+      assert.match(edits[0].newText, /void main\(\) \{/);
+      closeDocument(formattingPath);
+      return;
+    }
+    const applyEdit = (source, { range, newText }) => {
+      const lines = source.split("\n");
+      const offset = ({ line, character }) => {
+        assert.ok(line < lines.length && character <= lines[line].replace(/\r$/, "").length);
+        return lines.slice(0, line).reduce((total, value) => total + value.length + 1, 0) + character;
+      };
+      return source.slice(0, offset(range.start)) + newText + source.slice(offset(range.end));
+    };
+    assert.equal(edits.length, 1);
+    const formatted = applyEdit(formattingText, edits[0]);
+    assert.match(formatted, /void main\(\) \{/);
+    assert.ok(formatted.startsWith("#version 450\n"));
+    const prefix = "// 😀 untouched\r\n".repeat(120);
+    const pasted = prefix + "void main() {\r\n  float x=1.;\r\n  x += 2.;\r\n}\r\n";
+    const rangeRequest = () => connection.request("textDocument/rangeFormatting", {
+      textDocument: { uri: uriFor(formattingPath) },
+      range: { start: { line: 121, character: 2 }, end: { line: 121, character: 13 } },
+      options: { tabSize: 4, insertSpaces: true },
+    });
+    const replaceBuffer = (version, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: uriFor(formattingPath), version }, contentChanges: [{ text }],
+    });
+    await replaceBuffer(2, pasted);
+    const rangeEdits = await rangeRequest();
+    assert.equal(rangeEdits.length, 1);
+    assert.equal(rangeEdits[0].range.start.line, 121, JSON.stringify(rangeEdits[0].range));
+    assert.equal(rangeEdits[0].range.end.line, 121);
+    const afterPaste = applyEdit(pasted, rangeEdits[0]);
+    assert.ok(afterPaste.startsWith(prefix + "void main() {\r\n"));
+    assert.match(afterPaste, /float x = 1\.;\r\n  x \+= 2\.;\r\n\}\r\n$/);
+    await replaceBuffer(3, afterPaste);
+    assert.deepEqual(await rangeRequest(), [], "formatting an unchanged range should not edit the buffer");
     closeDocument(formattingPath);
   });
 
@@ -1356,10 +1411,7 @@ void main() {
     }
     assert.equal(exit.code, 0, `host exited with code ${exit.code}, signal ${exit.signal}`);
     if (!options.serverOnly) {
-      assert.ok(connection.serverPids.size > 0, `bridge did not report a child PID on stderr:\n${connection.stderr}`);
-      for (const pid of connection.serverPids) {
-        assert.equal(isProcessAlive(pid), false, `shader-language-server PID ${pid} survived bridge shutdown`);
-      }
+      await assertProjectServersExited(connection);
     }
   });
 
@@ -1388,8 +1440,7 @@ void main() {
       restarted.notify("exit", null);
       restarted.child.stdin.end();
       assert.equal((await restarted.waitForExit()).code, 0);
-      assert.ok(restarted.serverPids.size > 0);
-      for (const pid of restarted.serverPids) assert.equal(isProcessAlive(pid), false);
+      await assertProjectServersExited(restarted);
     } finally {
       if (!restarted.exitResult) {
         restarted.terminate();

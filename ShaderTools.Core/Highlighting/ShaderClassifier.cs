@@ -382,6 +382,7 @@ public static class ShaderClassifier
         private static readonly HashSet<string> ScalarKeywords = new HashSet<string>(StringComparer.Ordinal)
         {
             "void", "bool", "int", "uint", "float", "double", "half", "short", "ushort", "long", "ulong", "char",
+            "int64_t", "uint64_t",
         };
 
         private static readonly HashSet<string> Keywords = new HashSet<string>(StringComparer.Ordinal)
@@ -1209,7 +1210,8 @@ public static class ShaderClassifier
                 return true;
             }
 
-            if (IsGlslVectorOrMatrix(value))
+            if (IsGlslVectorOrMatrix(value) ||
+                (!hlsl && value is ("i64vec2" or "i64vec3" or "i64vec4" or "u64vec2" or "u64vec3" or "u64vec4")))
             {
                 return true;
             }
