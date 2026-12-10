@@ -51,7 +51,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             panel.Children.Add(status);
             panel.Children.Add(apply);
             Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            status.Text = "Place the caret on a line inside a conditional block, then inspect the branch.";
+            status.Text = "Right-click a conditional directive or a line inside its block and choose Inspect branch at caret.";
             inspect.Click += (_, __) => Inspect();
             apply.Click += (_, __) => Run(ActivateAsync);
             restore.Click += (_, __) => Run(RestoreAsync);

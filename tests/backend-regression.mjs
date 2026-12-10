@@ -122,6 +122,41 @@ try {
       assert.ok((await request('textDocument/documentSymbol', { textDocument: { uri } })).result.length);
     });
   } else {
+    await test('requiredDefines selects the branch at the end of its logical directive', async () => {
+      const rows = [
+        '#version 450',
+        '#ifdef DEBUG_COLOR', '#if defined(INNER)', 'float a;', '#endif',
+        '#elif defined(ALT)', 'float b;', '#endif',
+        '#ifdef TINT // optional', 'float c;', '#endif',
+        '#if defined(FOG) && \\', '    QUALITY >= 2', 'float d;', '#endif',
+        'void main() {}', ''
+      ];
+      const file = path.join(temporary, 'directives.frag'), text = rows.join('\n');
+      const textDocument = { uri: pathToFileURL(file).href };
+      writeFileSync(file, text);
+      notify('textDocument/didOpen', { textDocument: { ...textDocument, languageId: 'glsl', version: 1, text } });
+      try {
+        const response = await request('textDocument/diagnostic', { textDocument });
+        const inactive = response.result.items.filter(item => item.tags?.includes(1)).map(item => item.range.start);
+        const check = async (line, expected, character = rows[line].length) => {
+          const position = { line, character };
+          const result = await request('textDocument/requiredDefines', { textDocument, position });
+          assert.ok(Array.isArray(result.result), JSON.stringify(result));
+          assert.deepEqual(Object.fromEntries(result.result.map(({ name, value }) => [name, value])), expected,
+            JSON.stringify({ directive: rows[line], position, result: result.result }));
+        };
+        // The outer branch starts at EOL. Moving down to the inner directive's end adds INNER.
+        assert.ok(inactive.some(p => p.line === 1 && p.character === rows[1].length), JSON.stringify(inactive));
+        await check(1, {}, 0);
+        await check(1, {}, rows[1].length - 1);
+        await check(1, { DEBUG_COLOR: '1' });
+        await check(2, { DEBUG_COLOR: '1', INNER: '1' });
+        await check(5, { ALT: '1' });
+        await check(8, { TINT: '1' });
+        await check(11, {});
+        await check(12, { FOG: '1', QUALITY: '2' });
+      } finally { notify('textDocument/didClose', { textDocument }); }
+    });
     for (const shared of [false, true]) {
       await test('requiredDefines activates and restores a Unicode branch in ' + (shared ? 'a shared include' : 'the root shader'), async () => {
         const directory = path.join(temporary, shared ? 'branch-include' : 'branch-root');
@@ -130,7 +165,8 @@ try {
         const rootUri = pathToFileURL(rootFile).href;
         const textDocument = { uri: shared ? pathToFileURL(headerFile).href : rootUri };
         const feature = '/* Кириллица 🌤 */ float feature = 1.0;';
-        const branch = ['#if defined(FOG) && QUALITY >= 2', feature, '#else', 'float feature = 0.0;', '#endif', '']
+        const directive = '#if defined(FOG) && QUALITY >= 2';
+        const branch = [directive, feature, '#else', 'float feature = 0.0;', '#endif', '']
           .join(shared ? '\r\n' : '\n');
         const text = '#version 450\n#extension GL_GOOGLE_include_directive : require\n' +
           (shared ? '#include "branch.glsl"\n' : branch) + 'void main() {}\n';
@@ -150,7 +186,10 @@ try {
           const covering = n => ranges.find(range => range.start.line <= n && range.end.line >= n);
           assert.ok(covering(line), JSON.stringify(ranges));
           assert.equal(covering(activeLine), undefined);
-          if (line === target) assert.deepEqual(covering(line).end, { line, character: feature.length });
+          if (line === target) {
+            assert.deepEqual(covering(line).start, { line: target - 1, character: directive.length });
+            assert.deepEqual(covering(line).end, { line, character: feature.length });
+          }
         };
         notify('textDocument/didOpen', { textDocument: { uri: rootUri, languageId: 'glsl', version: 1, text } });
         if (shared) notify('textDocument/didOpen', { textDocument: { ...textDocument, languageId: 'glsl', version: 1, text: branch } });
@@ -166,9 +205,12 @@ try {
           assert.ok(Array.isArray(response.result), JSON.stringify(response));
           const defines = Object.fromEntries(response.result.map(({ name, value }) => [name, value]));
           assert.deepEqual(defines, { FOG: '1', QUALITY: '2' });
+          const atDirective = await required(target - 1, directive.length);
+          assert.deepEqual(Object.fromEntries(atDirective.result.map(({ name, value }) => [name, value])), defines);
           select({ ...saved, defines: { ...saved.defines, ...defines } });
           await checkInactive(fallback, target);
           // The server cannot express an undefine. Empty requirements can still mean an inactive line.
+          assert.deepEqual((await required(fallback - 1, '#else'.length)).result, []);
           assert.deepEqual((await required(fallback, 5)).result, []);
           select(saved);
           await checkInactive(target, fallback);

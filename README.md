@@ -126,8 +126,8 @@ Select a variant in **Shader Explorer > Variants** and click **Activate**. **Aut
 
 ### Try an inactive branch
 
-1. Place the caret on a dimmed line inside a GLSL or HLSL conditional block.
-2. Choose **Extensions > Shader Tools > Inspect branch at caret**. The **Branch** tab shows the current and suggested macro values. Inspection alone changes nothing.
+1. Right-click a GLSL or HLSL directive such as `#if`, `#ifdef` or `#elif`, or a dimmed line in its block. Choose **Inspect branch at caret**.
+2. Review the current and suggested macro values in the **Branch** tab. You can also start the inspection from **Extensions > Shader Tools** or Shader Explorer. Inspection alone changes nothing.
 3. Choose **Activate saved variant** if a matching variant exists, or **Try temporary variant** to test the values in memory.
 4. Use **Restore previous** to return to the original variant or automatic context. **Save as…** writes a temporary variant to a new JSON file. Open it with **Variants > Load…** in the same workspace.
 

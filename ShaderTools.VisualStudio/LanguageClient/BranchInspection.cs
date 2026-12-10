@@ -6,6 +6,7 @@ using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.TextManager.Interop;
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
+using ShaderTools.Core.Preprocessing;
 using System;
 using System.IO;
 using System.Threading;
@@ -19,7 +20,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
         private readonly ShaderLanguageClient client;
         private readonly string file;
         private readonly int line;
-        private readonly int column;
+        private (int Line, int Character) probe;
         private readonly VariantSelection selection;
         private JObject context;
 
@@ -30,7 +31,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
             snapshot = new WeakReference<ITextSnapshot>(caret.Snapshot);
             var row = caret.GetContainingLine();
             line = row.LineNumber;
-            column = caret.Position - row.Start.Position;
+            probe = (line, caret.Position - row.Start.Position);
             selection = client.Selection;
         }
 
@@ -61,18 +62,24 @@ namespace ShaderTools.VisualStudio.LanguageClient
                     return new BranchInspection(client, document.FilePath, view.Caret.Position.BufferPosition);
                 }
             }
-            throw new InvalidOperationException("Place the caret inside a conditional block in a GLSL or HLSL file.");
+            throw new InvalidOperationException("Place the caret on a conditional directive or inside its block in a GLSL or HLSL file.");
         }
 
         internal static async Task<BranchInspection> InspectAsync(ShaderLanguageClient client, string catalog, CancellationToken token)
         {
             var inspection = await CaptureAsync(client, token);
+            if (!inspection.snapshot.TryGetTarget(out var snapshot))
+            {
+                throw new InvalidOperationException("The document changed. Inspect the branch again.");
+            }
+            inspection.probe = await Task.Run(() =>
+                ShaderDirectives.BranchPosition(snapshot.GetText(), inspection.line, inspection.probe.Character), token);
             await client.EnsureDocumentAsync(inspection.file, token);
             inspection.context = await inspection.GetContextAsync(token);
             var parameters = new JObject
             {
                 ["textDocument"] = inspection.Document(),
-                ["position"] = new JObject { ["line"] = inspection.line, ["character"] = inspection.column }
+                ["position"] = new JObject { ["line"] = inspection.probe.Line, ["character"] = inspection.probe.Character }
             };
             JToken required = await client.RequestAsync("textDocument/requiredDefines", parameters, token);
             inspection.Inactive = await inspection.ReadInactiveAsync(token);
@@ -107,7 +114,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
         {
             JToken report = await client.RequestAsync("textDocument/diagnostic",
                 new JObject { ["textDocument"] = Document() }, token);
-            return VariantSelection.IsInactive(report, line);
+            return VariantSelection.IsInactive(report, probe.Line);
         }
 
         private void CheckCurrent(CancellationToken token)

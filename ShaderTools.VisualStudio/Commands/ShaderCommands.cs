@@ -1,4 +1,5 @@
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
@@ -18,19 +19,30 @@ namespace ShaderTools.VisualStudio.Commands
     {
         public static readonly Guid CommandSet = new Guid("74156DDE-8CA2-4A51-ACCA-94C52A6DB371");
         public const int ShowWindow = 0x0100, Restart = 0x0101, ShowOutput = 0x0102, EditConfiguration = 0x0103,
-            EditVariants = 0x0104, Validate = 0x0105, ShowOptions = 0x0106, InspectBranch = 0x0107;
+            EditVariants = 0x0104, Validate = 0x0105, ShowOptions = 0x0106, InspectBranch = 0x0107, InspectBranchContext = 0x0108;
 
         public static async Task InitializeAsync(ShaderToolsPackage package)
         {
             OleMenuCommandService commands = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            var dte = await package.GetServiceAsync(typeof(SDTE)) as EnvDTE.DTE;
             Add(commands, ShowWindow, () => package.ShowToolWindowAsync(typeof(ShaderToolsWindow), 0, true, package.DisposalToken));
-            Add(commands, InspectBranch, async () =>
+            async Task InspectBranchAsync()
             {
                 var window = await package.ShowToolWindowAsync(typeof(ShaderToolsWindow), 0, true, package.DisposalToken);
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
                 if (window?.Content is ShaderToolsControl control) { control.InspectBranch(); }
-            });
+            }
+
+            Add(commands, InspectBranch, InspectBranchAsync);
+            var context = new OleMenuCommand((_, __) => Run(InspectBranchAsync), new CommandID(CommandSet, InspectBranchContext));
+            context.BeforeQueryStatus += (_, __) =>
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                context.Visible = context.Enabled = ShaderContentTypes.ForPath(dte?.ActiveDocument?.FullName)
+                    is ShaderContentTypes.Glsl or ShaderContentTypes.Hlsl;
+            };
+            commands?.AddCommand(context);
             Add(commands, Restart, () => Client().RestartAsync());
             Add(commands, ShowOutput, ShaderOutput.ShowAsync);
             Add(commands, EditConfiguration, () => EditProjectFileAsync(false));

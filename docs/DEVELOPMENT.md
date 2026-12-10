@@ -89,7 +89,7 @@ For argument hints, declare `float example(float first, int second);` and type `
 
 For navigation, declare `float shade(float scalar)` and `float shade(vec2 coords)` in a fragment shader. Press F12 on `shade(uv)` where `uv` is a `vec2`. If the server returns both declarations, use the arrow keys and Enter to choose one. Check that F12 on a quoted include opens its file directly. Both F12 cases were verified in isolated VS 2022 and VS 2026 profiles for 0.3.0. Repeat with Ctrl+click to test the mouse gesture separately.
 
-For conditional branches, open the parent `examples` folder and follow the [BasicShaders walkthrough](../examples/BasicShaders/README.md). Check that the dimmed lines and parameter hints follow the active branch. Move the caret to another line after inspection and verify that activation asks for a fresh inspection. Check that **Restore previous** also works after refreshing the variant list. The source file and existing variant catalog should remain unchanged.
+For conditional branches, open the parent `examples` folder and follow the [BasicShaders walkthrough](../examples/BasicShaders/README.md). Right-click the start of each directive and compare the suggestions with those from the dimmed assignment below it. Check that the dimmed lines and parameter hints follow the active branch. Move the caret to another line after inspection and verify that activation asks for a fresh inspection. Check that **Restore previous** also works after refreshing the variant list. The source file and existing variant catalog should remain unchanged.
 
 HLSL may use the separate HLSL Tools editor. See the BasicShaders README for its configuration.
 

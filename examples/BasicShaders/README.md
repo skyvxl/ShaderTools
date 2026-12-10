@@ -8,4 +8,4 @@ Open this directory as the workspace to try project settings, include resolution
 
 In Shader Tools, use **Ctrl+click** on an include filename or a symbol to open its definition (subject to Visual Studio's Go To Definition mouse gesture setting). **F12** remains available from the keyboard.
 
-Open [branches.frag](shaders/branches.frag) in automatic mode. Put the caret on the assignment inside the `FOG` block and choose **Extensions > Shader Tools > Inspect branch at caret**. Try the temporary variant with `FOG=1` and `QUALITY=2`. Click **Restore previous**, then inspect the assignment inside `DEBUG_COLOR` to try the saved **Debug color** variant.
+Open [branches.frag](shaders/branches.frag) in automatic mode. Right-click `#if defined(FOG) && QUALITY >= 2` and choose **Inspect branch at caret**. Try the temporary variant with `FOG=1` and `QUALITY=2`. Click **Restore previous**, then right-click `#ifdef DEBUG_COLOR` and use the same command to try the saved **Debug color** variant.

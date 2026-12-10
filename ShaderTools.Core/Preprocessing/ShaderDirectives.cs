@@ -8,10 +8,17 @@ namespace ShaderTools.Core.Preprocessing;
 /// <summary>Lexes directive lines only; does not claim to evaluate compiler preprocessing.</summary>
 public sealed class ShaderDirective
 {
-    internal ShaderDirective(string name, string argument, int line) { Name = name; Argument = argument; Line = line; }
+    internal ShaderDirective(string name, string argument, int line, int endLine, int endCharacter)
+    {
+        Name = name;
+        Argument = argument;
+        Line = line;
+        End = (endLine, endCharacter);
+    }
     public string Name { get; }
     public string Argument { get; }
     public int Line { get; }
+    internal (int Line, int Character) End { get; }
     public string? IncludePath
     {
         get
@@ -30,6 +37,22 @@ public sealed class ShaderDirective
 
 public static class ShaderDirectives
 {
+    public static (int Line, int Character) BranchPosition(string source, int line, int character)
+    {
+        foreach (var directive in Read(source))
+        {
+            if (directive.Line > line) { break; }
+            if (line > directive.End.Line) { continue; }
+            // shader-sense starts the branch at the end of the condition. The next line may open a nested branch.
+            if (directive.Name is "if" or "ifdef" or "ifndef" or "elif" or "elifdef" or "elifndef" or "else")
+            {
+                return directive.End;
+            }
+            break;
+        }
+        return (line, character);
+    }
+
     public static IEnumerable<ShaderDirective> Read(string source)
     {
         using StringReader reader = new StringReader(source);
@@ -95,7 +118,7 @@ public static class ShaderDirectives
                 continue;
             }
 
-            yield return new ShaderDirective(text.Substring(0, nameEnd), text.Substring(nameEnd).Trim(), startLine);
+            yield return new ShaderDirective(text.Substring(0, nameEnd), text.Substring(nameEnd).Trim(), startLine, lineNumber, line.Length);
         }
     }
 }
