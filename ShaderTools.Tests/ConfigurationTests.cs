@@ -29,6 +29,9 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Equal("ShaderModel6_8", configuration.Settings.SelectToken("hlsl.shaderModel")?.Value<string>());
         Assert.Equal("Vulkan1_3", configuration.Settings.SelectToken("glsl.targetClient")?.Value<string>());
         Assert.Equal("SPIRV1_6", configuration.Settings.SelectToken("glsl.spirvVersion")?.Value<string>());
+        Assert.Null(configuration.Settings.SelectToken("glsl.version"));
+        Assert.False(configuration.Settings["glsl"]!.Value<bool>("autoMapBindings"));
+        Assert.False(configuration.Settings["glsl"]!.Value<bool>("autoMapLocations"));
         Assert.Equal("off", configuration.Settings.SelectToken("trace.server")?.Value<string>());
         Assert.Empty((JArray)configuration.Settings["includes"]!);
         Assert.Empty((JObject)configuration.Settings["defines"]!);
@@ -46,7 +49,8 @@ public sealed class ConfigurationTests : IDisposable
               "includes": ["user-includes"],
               "defines": { "FROM_USER": "1", "WINNER": "user" },
               "pathRemapping": { "/engine": "user-engine" },
-              "hlsl": { "version": "V2018", "enabled": false },
+              "hlsl": { "version": "V2018", "enabled": false, "preamble": "helpers/user.hlsli" },
+              "glsl": { "version": { "version": 460, "profile": "Core" }, "autoMapBindings": true },
               "serverPath": "ignored.exe"
             }
             """);
@@ -55,7 +59,12 @@ public sealed class ConfigurationTests : IDisposable
               "includes": ["project-includes"],
               "defines": { "FROM_PROJECT": "1", "WINNER": "project" },
               "pathRemapping": { "/game": "project-game" },
-              "glsl": { "preamble": "shaders/preamble.glsl" },
+              "glsl": {
+                "preamble": "shaders/preamble.glsl",
+                "version": { "profile": "Compatibility" },
+                "autoMapBindings": false,
+                "autoMapLocations": true
+              },
               "configOverride": "config/compiler.json",
               "severity": "warning"
             }
@@ -70,6 +79,11 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Equal(Path.Combine(userDirectory, "user-engine"), settings.SelectToken("pathRemapping./engine")?.Value<string>());
         Assert.Equal(Path.Combine(_root, "project-game"), settings.SelectToken("pathRemapping./game")?.Value<string>());
         Assert.Equal(Path.Combine(_root, "shaders", "preamble.glsl"), settings.SelectToken("glsl.preamble")?.Value<string>());
+        Assert.Equal(Path.Combine(userDirectory, "helpers", "user.hlsli"), settings.SelectToken("hlsl.preamble")?.Value<string>());
+        Assert.Equal(460, (int?)settings.SelectToken("glsl.version.version"));
+        Assert.Equal("Compatibility", (string?)settings.SelectToken("glsl.version.profile"));
+        Assert.False((bool?)settings.SelectToken("glsl.autoMapBindings"));
+        Assert.True((bool?)settings.SelectToken("glsl.autoMapLocations"));
         Assert.Equal(Path.Combine(_root, "config", "compiler.json"), settings.Value<string>("configOverride"));
         Assert.Equal("V2018", settings.SelectToken("hlsl.version")?.Value<string>());
         Assert.Equal("warning", settings.Value<string>("severity"));
@@ -126,6 +140,18 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("{ \"includes\": \"inc\" }", "includes")]
     [InlineData("{ \"defines\": { \"COUNT\": 2 } }", "defines.COUNT")]
     [InlineData("{ \"glsl\": { \"targetClient\": \"DirectX\" } }", "glsl.targetClient")]
+    [InlineData("""{ "glsl": { "version": 450 } }""", "glsl.version")]
+    [InlineData("""{ "glsl": { "version": { "Version": 450 } } }""", "glsl.version.Version")]
+    [InlineData("""{ "glsl": { "version": { "version": "450" } } }""", "glsl.version.version")]
+    [InlineData("""{ "glsl": { "version": { "version": 450.0 } } }""", "glsl.version.version")]
+    [InlineData("""{ "glsl": { "version": { "version": -1 } } }""", "glsl.version.version")]
+    [InlineData("""{ "glsl": { "version": { "version": 4294967296 } } }""", "glsl.version.version")]
+    [InlineData("""{ "glsl": { "version": { "profile": "core" } } }""", "glsl.version.profile")]
+    [InlineData("""{ "glsl": { "version": { "profile": null } } }""", "glsl.version.profile")]
+    [InlineData("""{ "glsl": { "autoMapBindings": 1 } }""", "glsl.autoMapBindings")]
+    [InlineData("""{ "glsl": { "autoMapLocations": "true" } }""", "glsl.autoMapLocations")]
+    [InlineData("""{ "glsl": { "preamble": 123 } }""", "glsl.preamble")]
+    [InlineData("""{ "hlsl": { "preamble": false } }""", "hlsl.preamble")]
     [InlineData("{ \"hlsl\": { \"enable16bitTypes\": \"yes\" } }", "hlsl.enable16bitTypes")]
     [InlineData("{ \"trace\": { \"server\": \"everything\" } }", "trace.server")]
     public void LoadRejectsWrongTypesAndEnumValues(string json, string property)

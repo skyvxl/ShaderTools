@@ -3,11 +3,11 @@
 This distribution contains the following third-party components. The license
 files named below are shipped in the `licenses` directory.
 
-## shader-language-server 1.6.2
+## shader-language-server 2.1.0
 
 - Component: `ShaderTools.VisualStudio/Server/shader-language-server.exe`
 - Project: [antaalt/shader-sense](https://github.com/antaalt/shader-sense)
-- Release: `v1.6.2` (`9d11fa8f6ca114819cedcc3beb5d5121666689f1`)
+- Release: `v2.1.0` (`96ad5f706071b2f30fd46dee0b4df9bb684bf454`)
 - License: MIT, copyright (c) 2024 antaalt
 - License file: `licenses/shader-sense-LICENSE.txt`
 
@@ -17,9 +17,9 @@ release archive. Its SHA-256 and the individual file hashes are pinned in
 
 The server's dependency notices are reproduced in
 `licenses/ShaderLanguageServer-ThirdPartyNotices.txt`, including native glslang,
-Naga, tree-sitter and the shader grammars. Its inventory covers 149 packages
-from the pinned Cargo.lock dependency closure (including build and optional
-platform dependencies), with source URLs and verified archive checksums.
+Naga, SPIR-V libraries, and the WESL compiler and grammar. Its inventory covers
+214 external packages from the pinned Cargo.lock, including build and optional
+platform dependencies. Each entry records its source URL and archive checksum.
 
 ## Shader Validator TextMate grammars
 
@@ -40,7 +40,7 @@ file extensions supported by Shader Tools.
 
 - Components: `ShaderTools.VisualStudio/Server/dxcompiler.dll` and `ShaderTools.VisualStudio/Server/dxil.dll`
 - Project: [microsoft/DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler)
-- Release: `v1.8.2405`, selected by the shader-language-server `v1.6.2`
+- Release: `v1.8.2405`, selected by the shader-language-server `v2.1.0`
   Windows release workflow
 - License file: `licenses/DirectXShaderCompiler-LICENSE.txt`
 - Upstream third-party notices:

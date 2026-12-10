@@ -40,6 +40,31 @@ public sealed class NavigationTests
         Assert.Equal(5, target.Character);
     }
 
+    [Fact]
+    public void DefinitionTargetsAreUniqueByDecodedPathLineAndColumnInServerOrder()
+    {
+        var result = JArray.Parse("""
+            [
+              {"targetUri":"file:///H%3A/Shader%20Tools/shared.glsl","targetSelectionRange":{"start":{"line":8,"character":3}},"originSelectionRange":{"start":{"line":2,"character":1},"end":{"line":2,"character":6}}},
+              {"uri":"file:///h:/shader%20tools/SHARED.glsl","range":{"start":{"line":8,"character":3}}},
+              {"uri":"file:///H:/Shader%20Tools/shared.glsl","range":{"start":{"line":8,"character":5}}},
+              {"uri":"file:///H:/Shader%20Tools/shared.glsl","range":{"start":{"line":1,"character":3}}},
+              {"uri":"file:///H:/Other/shared.glsl","range":{"start":{"line":8,"character":3}}}
+            ]
+            """);
+
+        DefinitionLocation[] targets = DefinitionLocation.Read(result).ToArray();
+
+        Assert.Equal(new[]
+        {
+            (@"H:\Shader Tools\shared.glsl", 8, 3),
+            (@"H:\Shader Tools\shared.glsl", 8, 5),
+            (@"H:\Shader Tools\shared.glsl", 1, 3),
+            (@"H:\Other\shared.glsl", 8, 3)
+        }, targets.Select(target => (target.FilePath, target.Line, target.Character)));
+        Assert.True(JToken.DeepEquals(result[0]["originSelectionRange"], targets[0].OriginRange));
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("[]")]

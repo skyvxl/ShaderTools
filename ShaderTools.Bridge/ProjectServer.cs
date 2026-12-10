@@ -16,13 +16,17 @@ namespace ShaderTools.Bridge;
 internal sealed class ProjectServer : IDisposable
 {
     private readonly Process process;
+    private readonly int processId;
     private readonly ProtocolAdapter adapter;
+    private volatile ShaderSenseProtocol protocol = ShaderSenseProtocol.Legacy;
+    private readonly Action<string> log;
     private readonly Func<ProjectServer, JObject, Task> publish;
     private readonly Action<ProjectServer, Exception> failed;
     private readonly SemaphoreSlim writer = new SemaphoreSlim(1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JObject>> pending = new ConcurrentDictionary<int, TaskCompletionSource<JObject>>();
     private readonly CancellationTokenSource stopped = new CancellationTokenSource();
     private readonly Stream input;
+    private PreambleWatcher? preambles;
     private Task latestRequest = Task.CompletedTask;
     private int sequence;
     private int disposed;
@@ -32,6 +36,11 @@ internal sealed class ProjectServer : IDisposable
     {
         Root = root;
         Settings = settings;
+        foreach (string key in new[] { "glsl.preamble", "hlsl.preamble" })
+        {
+            if ((string?)settings.SelectToken(key) is string path && path.Length != 0) { PreamblePaths.Add(path); }
+        }
+        this.log = log;
         this.publish = publish;
         this.failed = failed;
         JObject wireSettings = (JObject)settings.DeepClone();
@@ -58,12 +67,12 @@ internal sealed class ProjectServer : IDisposable
         try
         {
             job.Add(process);
+            processId = process.Id;
             process.BeginErrorReadLine();
             input = process.StandardInput.BaseStream;
             Stream output = new BufferedStream(process.StandardOutput.BaseStream);
             // Framework pipe reads can block before returning their first Task.
             _ = Task.Run(() => ReadAsync(output));
-            log("Started shader-language-server 1.6.2 (PID " + process.Id + "). Workspace: " + root);
         }
         catch
         {
@@ -78,6 +87,13 @@ internal sealed class ProjectServer : IDisposable
     public Dictionary<string, HashSet<string>> Dependencies { get; } = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
     public string Root { get; }
     public JObject Settings { get; }
+
+    public HashSet<string> PreamblePaths { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public void WatchPreambles(Action changed)
+    {
+        if (PreamblePaths.Count > 0) { preambles = new PreambleWatcher(PreamblePaths, changed, log); }
+    }
 
     public async Task<JObject> RequestAsync(JObject message, CancellationToken token)
     {
@@ -95,12 +111,12 @@ internal sealed class ProjectServer : IDisposable
             linked.CancelAfter(TimeSpan.FromSeconds(90));
             using var registration = linked.Token.Register(() => reply.TrySetCanceled());
             await WriteAsync(request, linked.Token).ConfigureAwait(false);
-            return await reply.Task.ConfigureAwait(false);
+            return protocol.FromServer((string?)request["method"], await reply.Task.ConfigureAwait(false));
         }
         finally { pending.TryRemove(id, out _); }
     }
 
-    public async Task WriteAsync(JObject message, CancellationToken token)
+    public async Task WriteAsync(JObject message, CancellationToken token, string? responseTo = null)
     {
         if ((string?)message["method"] == "textDocument/didChange")
         {
@@ -110,7 +126,7 @@ internal sealed class ProjectServer : IDisposable
             if (!preceding.IsCompleted) { await Task.WhenAny(preceding, Task.Delay(250, token)).ConfigureAwait(false); }
         }
         await writer.WaitAsync(token).ConfigureAwait(false);
-        try { await LspFraming.WriteAsync(input, message, token).ConfigureAwait(false); }
+        try { await LspFraming.WriteAsync(input, protocol.ToServer(message, responseTo), token).ConfigureAwait(false); }
         finally { writer.Release(); }
     }
 
@@ -119,9 +135,13 @@ internal sealed class ProjectServer : IDisposable
         return WriteAsync(adapter.AdaptClientMessage(message), token);
     }
 
-    public Task<JObject> InitializeAsync(JObject message, CancellationToken token)
+    public async Task<JObject> InitializeAsync(JObject message, CancellationToken token)
     {
-        return RequestAsync(adapter.AdaptClientMessage(message), token);
+        JObject reply = await RequestAsync(adapter.AdaptClientMessage(message), token).ConfigureAwait(false);
+        protocol = ShaderSenseProtocol.FromInitializeReply(reply);
+        log("Started shader-language-server " + (protocol.Version ?? "(version unavailable)") +
+            " (PID " + processId + "). Workspace: " + Root);
+        return reply;
     }
 
     private async Task ReadAsync(Stream output)
@@ -142,7 +162,7 @@ internal sealed class ProjectServer : IDisposable
                 }
                 else if (adapter.GetServerRequestResponse(message) is JObject response)
                 {
-                    await WriteAsync(response, stopped.Token).ConfigureAwait(false);
+                    await WriteAsync(response, stopped.Token, (string?)message["method"]).ConfigureAwait(false);
                 }
                 else
                 {
@@ -174,6 +194,7 @@ internal sealed class ProjectServer : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
+        preambles?.Dispose();
         stopped.Cancel();
         try { if (!process.HasExited) { process.Kill(); } }
         catch (InvalidOperationException) { }

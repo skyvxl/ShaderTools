@@ -13,7 +13,7 @@ namespace ShaderTools.Core.Protocol
         private readonly ProtocolAdapter adapter;
         private readonly ClientFileUris fileUris = new ClientFileUris();
         private readonly PositionEncodingConverter positions;
-        private readonly SemaphoreSlim serverWriter = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim serverWriter;
         private readonly SemaphoreSlim clientWriter = new SemaphoreSlim(1, 1);
         private readonly RequestLifetime requests;
         private readonly RequestLimits limits;
@@ -24,8 +24,10 @@ namespace ShaderTools.Core.Protocol
         public bool RecoveryRequired { get; private set; }
         private volatile bool clientExit;
 
-        public LspRelay(ProtocolAdapter adapter, Action<string>? log = null, RequestLimits? limits = null, PositionEncodingConverter? positions = null)
+        public LspRelay(ProtocolAdapter adapter, Action<string>? log = null, RequestLimits? limits = null,
+            PositionEncodingConverter? positions = null, SemaphoreSlim? serverWriter = null)
         {
+            this.serverWriter = serverWriter ?? new SemaphoreSlim(1, 1);
             this.adapter = adapter;
             this.positions = positions ?? new PositionEncodingConverter();
             this.log = log ?? (_ => { });
@@ -156,9 +158,7 @@ namespace ShaderTools.Core.Protocol
 
                     message["params"]!["id"] = request.WireId.DeepClone();
                 }
-                positions.ProcessClientMessage(message);
-                JObject adapted = adapter.AdaptClientMessage(message);
-                await SendServerAsync(serverInput, adapted, token).ConfigureAwait(false);
+                await SendServerAsync(serverInput, message, token, fromEditor: true).ConfigureAwait(false);
                 if ((string?)message["method"] == "initialized")
                 {
                     await NotifyConfigurationAsync(serverInput, token).ConfigureAwait(false);
@@ -352,12 +352,21 @@ namespace ShaderTools.Core.Protocol
             return WriteBoundedAsync(clientWriter, ct => LspFraming.WriteAsync(stream, message, ct), limits.WriteMilliseconds, token);
         }
 
-        private Task SendServerAsync(ILspTransport transport, JObject message, CancellationToken token)
+        private Task SendServerAsync(ILspTransport transport, JObject message, CancellationToken token, bool fromEditor = false)
         {
             // A routed initialize also starts a process and negotiates its capabilities.
             int timeout = (string?)message["method"] == "initialize" && transport is not StreamLspTransport
                 ? limits.InitializeMilliseconds : limits.WriteMilliseconds;
-            return WriteBoundedAsync(serverWriter, ct => transport.WriteAsync(message, ct), timeout, token);
+            return WriteBoundedAsync(serverWriter, ct =>
+            {
+                // A preamble reload must never replay an updated snapshot before its incremental edit is sent.
+                if (fromEditor)
+                {
+                    positions.ProcessClientMessage(message);
+                    message = adapter.AdaptClientMessage(message);
+                }
+                return transport.WriteAsync(message, ct);
+            }, timeout, token);
         }
 
         private async Task WriteBoundedAsync(SemaphoreSlim writer, Func<CancellationToken, Task> send, int timeout, CancellationToken token)

@@ -23,6 +23,7 @@ public sealed class DefinitionLocation
     public static IEnumerable<DefinitionLocation> Read(JToken? response)
     {
         IEnumerable<JToken?> items = response is JArray array ? array : new[] { response };
+        var positionsByPath = new Dictionary<string, HashSet<(int Line, int Character)>>(StringComparer.OrdinalIgnoreCase);
         foreach (JToken? item in items)
         {
             if (item is not JObject location)
@@ -45,7 +46,17 @@ public sealed class DefinitionLocation
                 continue;
             }
 
-            yield return new DefinitionLocation(uri.LocalPath, line, character, location["originSelectionRange"]?.DeepClone());
+            string filePath = uri.LocalPath;
+            if (!positionsByPath.TryGetValue(filePath, out var positions))
+            {
+                positions = new HashSet<(int Line, int Character)>();
+                positionsByPath.Add(filePath, positions);
+            }
+
+            if (positions.Add((line, character)))
+            {
+                yield return new DefinitionLocation(filePath, line, character, location["originSelectionRange"]?.DeepClone());
+            }
         }
     }
 

@@ -14,7 +14,7 @@ Requires **Visual Studio 2022 17.14+ or Visual Studio 2026, x64**. Most editor t
 - Folding, parameter hints and dimming of inactive code.
 - Shader variants and formatting through clang-format.
 
-The VSIX includes the official shader-language-server 1.6.2 Windows x64 release and its DXC libraries. Formatting needs a separate `clang-format.exe`. Building and testing the extension requires Node.js and the .NET SDK.
+The VSIX includes the official [shader-language-server 2.1.0 Windows x64 release](https://github.com/antaalt/shader-sense/releases/tag/v2.1.0) and its DXC libraries. Formatting needs a separate `clang-format.exe`. Building and testing the extension requires Node.js and the .NET SDK.
 
 ## Install and try it
 
@@ -42,7 +42,7 @@ Common shortcuts, with the default VS key bindings:
 | Format document | `Ctrl+K, Ctrl+D` |
 | Comment / uncomment | `Ctrl+K, Ctrl+C` / `Ctrl+K, Ctrl+U` |
 
-Ctrl+click follows VS's Go To Definition mouse setting. Its handler is included, but a live mouse test is still pending; server-side navigation is covered by the tests.
+Ctrl+click follows the Visual Studio **Go To Definition** mouse setting. When a symbol has several definitions, use the arrow keys and Enter or click an entry to choose one. Press Esc to cancel.
 
 ## Project settings
 
@@ -63,7 +63,27 @@ For example, an OpenGL project can use:
 }
 ```
 
-Include paths are relative to the configuration file. Set the GLSL version in the shader's `#version` directive. For Vulkan, use a matching target such as `Vulkan1_3` with `SPIRV1_6`; see [BasicShaders](examples/BasicShaders/.shadertools.json) and the [settings schema](schemas/shadertools.schema.json).
+By default, the shader's `#version` directive sets the GLSL version. If your engine overrides it, you can match that behavior in the editor. For example, this Vulkan project uses GLSL 450 and assigns resource bindings automatically.
+
+```json
+{
+  "glsl": {
+    "targetClient": "Vulkan1_3",
+    "spirvVersion": "SPIRV1_6",
+    "version": { "version": 450, "profile": "Core" },
+    "autoMapBindings": true,
+    "autoMapLocations": false
+  }
+}
+```
+
+Both auto-mapping options default to `false`. Keep explicit locations for Vulkan when possible. With `autoMapLocations` enabled, glslang can accept a shader that still fails SPIR-V validation.
+
+If your engine adds a common header before compilation, set `glsl.preamble` or `hlsl.preamble` to its path. Paths are relative to the settings file. Save the header to refresh shaders that use it. An empty string clears an inherited preamble.
+
+The compiler puts the preamble before the shader. For GLSL, put `#version` at the top of the preamble and omit it from the shader. If your shaders already declare `#version`, use the project's `defines` for shared macros instead.
+
+See [BasicShaders](examples/BasicShaders/.shadertools.json) and the [settings schema](schemas/shadertools.schema.json).
 
 Global settings are under **Tools > Options > Shader Tools > General**. Project settings take precedence. Configuration changes are loaded after saving; if a file is invalid, the last working settings are kept and the error is logged.
 

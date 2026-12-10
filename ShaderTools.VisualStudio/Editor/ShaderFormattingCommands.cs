@@ -118,7 +118,7 @@ namespace ShaderTools.VisualStudio.Editor
                     await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(BackgroundWork.Token);
                     if (view.IsClosed || !view.HasAggregateFocus || point != view.Caret.Position.BufferPosition) { return; }
                     if (symbol != null) { symbol.Navigate(PredefinedNavigableRelationships.Definition); }
-                    else { ShaderOutput.Log("No unique shader definition found at the caret."); }
+                    else { ShaderOutput.Log("No shader definition found at the caret."); }
                 }, "ShaderTools/GoToDefinition");
             }
 

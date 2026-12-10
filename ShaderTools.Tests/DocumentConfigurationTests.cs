@@ -28,6 +28,24 @@ public sealed class DocumentConfigurationTests : IDisposable
     }
 
     [Fact]
+    public void PreambleOverridesResolveAtTheirSourceAndEmptyPathsDisableInheritedValues()
+    {
+        Write(".shadertools.json", """{"glsl":{"preamble":"root.glsl"},"hlsl":{"preamble":"root.hlsli"}}""");
+        Write("first/.shadertools.json", """{"glsl":{"preamble":""},"hlsl":{"preamble":"project/preamble.inc"}}""");
+        Write("second/.shadertools.json", """{"hlsl":{"preamble":""}}""");
+        string first = Write("first/shaders/test.hlsl", "");
+        string second = Write("second/shaders/test.frag", "");
+
+        var firstSettings = ShaderConfiguration.LoadForDocument(root, first).Settings;
+        Assert.Equal(string.Empty, (string?)firstSettings.SelectToken("glsl.preamble"));
+        Assert.Equal(Path.Combine(root, "first", "project", "preamble.inc"), (string?)firstSettings.SelectToken("hlsl.preamble"));
+
+        var secondSettings = ShaderConfiguration.LoadForDocument(root, second).Settings;
+        Assert.Equal(Path.Combine(root, "root.glsl"), (string?)secondSettings.SelectToken("glsl.preamble"));
+        Assert.Equal(string.Empty, (string?)secondSettings.SelectToken("hlsl.preamble"));
+    }
+
+    [Fact]
     public void NestedProjectsDoNotBorrowSiblingOrOutsideWorkspaceSettings()
     {
         Write(".shadertools.json", """{"defines":{"OUTSIDE":"1"}}""");

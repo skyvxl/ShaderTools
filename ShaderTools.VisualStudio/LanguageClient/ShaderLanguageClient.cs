@@ -187,7 +187,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
         }
         public Task OnServerInitializedAsync()
         {
-            SetState(true, "Ready · GLSL / HLSL / WGSL · shader-sense 1.6.2");
+            SetState(true, "Ready · GLSL / HLSL / WGSL");
             ShaderVariant variant = ActiveVariant;
             long intent = Interlocked.Read(ref variantIntentVersion);
             if (variant != null)

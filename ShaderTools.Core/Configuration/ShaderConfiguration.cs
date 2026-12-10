@@ -1,3 +1,4 @@
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
@@ -58,6 +59,7 @@ public sealed class ShaderConfiguration
         "version",
         "enable16bitTypes",
         "spirv",
+        "preamble",
     };
 
     private static readonly HashSet<string> GlslProperties = new HashSet<string>(StringComparer.Ordinal)
@@ -66,6 +68,15 @@ public sealed class ShaderConfiguration
         "targetClient",
         "spirvVersion",
         "preamble",
+        "version",
+        "autoMapBindings",
+        "autoMapLocations",
+    };
+
+    private static readonly HashSet<string> GlslVersionProperties = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "version",
+        "profile",
     };
 
     private static readonly HashSet<string> WgslProperties = new HashSet<string>(StringComparer.Ordinal)
@@ -337,6 +348,7 @@ public sealed class ShaderConfiguration
         ValidateBoolean(hlsl, "enabled", filePath, "hlsl");
         ValidateBoolean(hlsl, "enable16bitTypes", filePath, "hlsl");
         ValidateBoolean(hlsl, "spirv", filePath, "hlsl");
+        ValidateOptionalString(hlsl, "preamble", filePath, "hlsl");
         ValidateEnum(hlsl, "version", filePath, "hlsl", "V2016", "V2017", "V2018", "V2021");
         ValidateEnum(
             hlsl,
@@ -364,9 +376,21 @@ public sealed class ShaderConfiguration
 
         ConfigurationJson.RejectUnknownProperties(glsl, GlslProperties, filePath, "glsl");
         ValidateBoolean(glsl, "enabled", filePath, "glsl");
+        ValidateBoolean(glsl, "autoMapBindings", filePath, "glsl");
+        ValidateBoolean(glsl, "autoMapLocations", filePath, "glsl");
         ValidateOptionalString(glsl, "preamble", filePath, "glsl");
         ValidateEnum(glsl, "targetClient", filePath, "glsl", "None", "Vulkan1_0", "Vulkan1_1", "Vulkan1_2", "Vulkan1_3", "OpenGL450");
         ValidateEnum(glsl, "spirvVersion", filePath, "glsl", "None", "SPIRV1_0", "SPIRV1_1", "SPIRV1_2", "SPIRV1_3", "SPIRV1_4", "SPIRV1_5", "SPIRV1_6");
+        if (OptionalObject(glsl, "version", filePath, "glsl") is JObject version)
+        {
+            ConfigurationJson.RejectUnknownProperties(version, GlslVersionProperties, filePath, "glsl.version");
+            if (version["version"] is JToken number &&
+                (number.Type != JTokenType.Integer || !uint.TryParse(number.ToString(Formatting.None), out _)))
+            {
+                throw ConfigurationJson.Invalid(filePath, "glsl.version.version", "must be an unsigned 32-bit integer");
+            }
+            ValidateEnum(version, "profile", filePath, "glsl.version", "None", "Core", "Compatibility", "Es");
+        }
     }
 
     private static void ValidateWgsl(JObject layer, string filePath)
@@ -473,14 +497,12 @@ public sealed class ShaderConfiguration
             }
         }
 
-        if (layer["configOverride"] is JValue configOverride)
+        foreach (string propertyPath in new[] { "configOverride", "hlsl.preamble", "glsl.preamble" })
         {
-            configOverride.Value = ConfigurationJson.ResolvePath(configOverride.Value<string>()!, baseDirectory, workspaceRoot, filePath, "configOverride");
-        }
-
-        if (layer.SelectToken("glsl.preamble") is JValue preamble)
-        {
-            preamble.Value = ConfigurationJson.ResolvePath(preamble.Value<string>()!, baseDirectory, workspaceRoot, filePath, "glsl.preamble");
+            if (layer.SelectToken(propertyPath) is JValue value)
+            {
+                value.Value = ConfigurationJson.ResolvePath(value.Value<string>()!, baseDirectory, workspaceRoot, filePath, propertyPath);
+            }
         }
     }
 

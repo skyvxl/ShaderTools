@@ -22,7 +22,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private readonly ProcessJob job;
     private readonly Action<string> log;
     private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
-    private readonly BlockingCollection<(ProjectServer? source, JObject message)> incoming = new BlockingCollection<(ProjectServer?, JObject)>(256);
+    private readonly SemaphoreSlim writeGate;
+    private readonly BlockingCollection<(ProjectServer? source, JObject message, bool retiring)> incoming = new(256);
+    private readonly Dictionary<string, ProjectServer> preambleDiagnostics = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ProjectServer> servers = new ConcurrentDictionary<string, ProjectServer>(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ProjectServer> owners = new ConcurrentDictionary<string, ProjectServer>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> languages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -38,8 +40,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private volatile Dictionary<string, string> compilationRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     public ProjectRouter(string server, string workspace, string? formatDirectory, ShaderConfigurationStore configurations,
-        PositionEncodingConverter documents, ProcessJob job, Action<string> log)
+        PositionEncodingConverter documents, ProcessJob job, Action<string> log, SemaphoreSlim writeGate)
     {
+        this.writeGate = writeGate;
         executable = Path.GetFullPath(server);
         this.workspace = workspace;
         this.formatDirectory = formatDirectory;
@@ -60,14 +63,12 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             while (true)
             {
                 var item = await Task.Run(() => incoming.Take(linked.Token), linked.Token).ConfigureAwait(false);
-                if (item.source == null || AcceptNotification(item.source, item.message)) { return item.message; }
+                if (item.source == null || AcceptNotification(item.source, item.message, item.retiring)) { return item.message; }
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return null; }
     }
 
-    // LspRelay serializes writes. Ownership, replay, and initialization therefore complete before the
-    // next editor message is dispatched, even when multiple compiler responses are outstanding.
     public async Task WriteAsync(JObject message, CancellationToken token)
     {
         string? method = (string?)message["method"];
@@ -107,7 +108,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 Publish(response);
                 return;
             case "initialized":
-                await servers[workspace].WriteAsync(message, token).ConfigureAwait(false);
+                var initialServer = servers[workspace];
+                await initialServer.WriteAsync(message, token).ConfigureAwait(false);
+                WatchPreambles(initialServer);
                 return;
             case "exit":
                 return;
@@ -228,8 +231,11 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         JObject reply = await server.InitializeAsync(initialization!, token).ConfigureAwait(false);
         if (reply["error"] != null) { throw new IOException("Project compiler initialization failed: " + reply["error"]); }
         await server.WriteAsync(Notification("initialized", new JObject()), token).ConfigureAwait(false);
+        WatchPreambles(server);
         return server;
     }
+
+    private void WatchPreambles(ProjectServer server) => server.WatchPreambles(() => _ = ReloadPreambleAsync(server));
 
     private async Task SelectVariantAsync(JObject message, CancellationToken token)
     {
@@ -377,13 +383,37 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         return result;
     }
 
-    private async Task ReloadAsync(JObject? watchedFiles, CancellationToken token)
+    private async Task ReloadPreambleAsync(ProjectServer server)
+    {
+        try
+        {
+            await writeGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+            try
+            {
+                if (!shuttingDown && IsCurrent(server))
+                {
+                    documents.ProcessClientMessage(Notification("workspace/didChangeWatchedFiles", new JObject()));
+                    await ReloadAsync(null, lifetime.Token, server).ConfigureAwait(false);
+                }
+            }
+            finally { writeGate.Release(); }
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            log("Shader preamble reload failed for " + server.Root + ": " + ex.Message);
+            lifetime.Cancel();
+        }
+    }
+
+    private async Task ReloadAsync(JObject? watchedFiles, CancellationToken token, ProjectServer? changedPreamble = null)
     {
         // shader-sense requests its config asynchronously. Restart only changed projects so the
         // following request always sees the replacement config (including deleted JSON layers).
         foreach (var server in servers.Values)
         {
-            if (!JToken.DeepEquals(server.Settings, Settings(server.Root))) { Remove(server); }
+            if (changedPreamble != null && server != changedPreamble) { continue; }
+            if (server == changedPreamble || !JToken.DeepEquals(server.Settings, Settings(server.Root))) { Remove(server); }
             else if (watchedFiles != null)
             {
                 server.Dependencies.Clear();
@@ -410,6 +440,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         await MoveDocumentsAsync(token).ConfigureAwait(false);
         overlaysDirty = true;
         if (!owners.IsEmpty || variantServer != null) { RetireUnused(); }
+        if (changedPreamble != null) { await SyncOverlaysAsync(token).ConfigureAwait(false); }
     }
 
     private async Task<JObject> WorkspaceSymbolsAsync(JObject message)
@@ -467,12 +498,23 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         return Task.CompletedTask;
     }
 
-    private bool AcceptNotification(ProjectServer server, JObject message)
+    private bool AcceptNotification(ProjectServer server, JObject message, bool retiring)
     {
-        if (!IsCurrent(server)) { return false; }
+        if (!retiring && !IsCurrent(server)) { return false; }
         if ((string?)message["method"] == "textDocument/publishDiagnostics" && (string?)message.SelectToken("params.uri") is string uri)
         {
-            return !owners.TryGetValue(Key(uri), out var owner) || owner == server;
+            string path = Key(uri);
+            if (retiring)
+            {
+                if (!preambleDiagnostics.TryGetValue(path, out var previous) || previous != server) { return false; }
+                return preambleDiagnostics.Remove(path);
+            }
+            if (owners.TryGetValue(path, out var owner) && owner != server) { return false; }
+            if (server.PreamblePaths.Contains(path) && message.SelectToken("params.diagnostics") is JArray { Count: > 0 })
+            {
+                preambleDiagnostics[path] = server;
+            }
+            else { preambleDiagnostics.Remove(path); }
         }
         return true;
     }
@@ -486,9 +528,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
     }
 
-    private void Publish(JObject message, ProjectServer? source = null)
+    private void Publish(JObject message, ProjectServer? source = null, bool retiring = false)
     {
-        try { incoming.Add((source, message), lifetime.Token); }
+        try { incoming.Add((source, message, retiring), lifetime.Token); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
 
@@ -503,6 +545,13 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private void Remove(ProjectServer server)
     {
         servers.TryRemove(server.Root, out _);
+        // A preamble is outside the include tree. Its replacement worker won't clear previous errors.
+        foreach (string path in server.PreamblePaths)
+        {
+            Publish(Notification("textDocument/publishDiagnostics", new JObject {
+                ["uri"] = new Uri(path).AbsoluteUri, ["diagnostics"] = new JArray()
+            }), server, retiring: true);
+        }
         foreach (var pair in callbacks.Where(pair => pair.Value.server == server)) { callbacks.TryRemove(pair.Key, out _); }
         server.Dispose();
     }

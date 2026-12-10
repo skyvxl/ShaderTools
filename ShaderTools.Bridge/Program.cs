@@ -53,11 +53,12 @@ namespace ShaderTools.Bridge
             using ProcessJob job = ProcessJob.CreateKillOnClose();
             using CancellationTokenSource lifetime = new CancellationTokenSource();
             var documents = new PositionEncodingConverter();
-            using ProjectRouter router = new ProjectRouter(server, configurationRoot, formatDirectory, configurations, documents, job, Log);
+            var serverWriter = new SemaphoreSlim(1, 1);
+            using ProjectRouter router = new ProjectRouter(server, configurationRoot, formatDirectory, configurations, documents, job, Log, serverWriter);
             var adapter = new ProtocolAdapter(root,
                 workspace => configurations.LoadWorkspace(string.IsNullOrEmpty(workspace) ? configurationRoot : workspace).Settings,
                 Log, configurations.LoadDocument, compilationRoot: router.CompilationRoot);
-            var relay = new LspRelay(adapter, Log, positions: documents);
+            var relay = new LspRelay(adapter, Log, positions: documents, serverWriter: serverWriter);
             Task monitor = MonitorParentAsync(arguments, lifetime);
             using Stream input = Console.OpenStandardInput();
             using Stream output = Console.OpenStandardOutput();

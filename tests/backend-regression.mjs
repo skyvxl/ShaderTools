@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, renameSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,6 +12,10 @@ const bridge = process.argv.includes('--bridge') ? path.resolve(process.argv[pro
   : path.join(root, 'ShaderTools.Bridge/bin/Release/net472/ShaderTools.Bridge.exe');
 const server = process.argv.includes('--server') ? path.resolve(process.argv[process.argv.indexOf('--server') + 1])
   : path.join(root, 'ShaderTools.VisualStudio/Server/shader-language-server.exe');
+const version = execFileSync(server, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
+  .trim().match(/^shader-language-server v(\d+\.\d+\.\d+)/)?.[1];
+assert.ok(version, 'Expected an official shader-language-server executable');
+const [major, minor] = version.split('.').map(Number);
 const temporary = mkdtempSync(path.join(os.tmpdir(), 'shader-backend-regression-'));
 const source = '#version 450\nstruct Material { float intensity; };\nfloat computeLocal(float value) { return value * 2.0; }\nvoid main() { float sampleValue = computeLocal(1.0); }\n';
 const file = path.join(temporary, 'main.frag.glsl');
@@ -24,6 +28,7 @@ const child = spawn(bridge, ['--server', server, '--workspace', temporary],
 const closed = new Promise(resolve => child.once('close', resolve));
 let buffer = Buffer.alloc(0), next = 10000, failures = 0;
 const responses = new Map(), pending = new Map();
+const published = new Map();
 const key = id => JSON.stringify(id);
 const send = message => {
   const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }));
@@ -49,7 +54,9 @@ child.stdout.on('data', chunk => {
     if (buffer.length < end + 4 + length) return;
     const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length));
     buffer = buffer.subarray(end + 4 + length);
-    if (message.method && Object.hasOwn(message, 'id')) {
+    if (message.method === 'textDocument/publishDiagnostics') {
+      published.set(fileURLToPath(message.params.uri).toLowerCase(), message.params.diagnostics);
+    } else if (message.method && Object.hasOwn(message, 'id')) {
       const result = message.method === 'workspace/configuration' ? message.params.items.map(() => config)
         : message.method === 'textDocument/shaderVariant' ? { shaderVariant: null } : null;
       send({ id: message.id, result });
@@ -78,8 +85,10 @@ const errors = async uri => {
   return response.result.items.filter(item => item.severity === 1);
 };
 try {
-  assert.ok((await request('initialize', { processId: process.pid, rootUri: pathToFileURL(temporary).href, capabilities: {} })).result);
+  const init = await request('initialize', { processId: process.pid, rootUri: pathToFileURL(temporary).href, capabilities: {} }, next++, 12000);
+  assert.ok(init.result, JSON.stringify(init));
   notify('initialized', {});
+  await test('Bridge reports the selected server version', () => assert.equal(init.result.serverInfo?.version, version));
   notify('textDocument/didOpen', { textDocument: { uri, languageId: 'glsl', version: 1, text: source } });
   assert.ok((await request('textDocument/documentSymbol', { textDocument: { uri } })).result.length);
   await test('compilation context reflects the actual analysis parameters', async () => {
@@ -219,6 +228,103 @@ try {
       if (rootOpen) notify('textDocument/didClose', { textDocument: { uri: rootUri } });
       notify('textDocument/didClose', { textDocument: { uri: headerUri } });
     }
+  });
+  if (major >= 2) await test('GLSL overrides update compiler diagnostics without changing the open shader', async () => {
+    const dir = path.join(temporary, 'glsl-options');
+    mkdirSync(dir);
+    const file = path.join(dir, 'main.frag');
+    const uri = pathToFileURL(file).href;
+    const text = '#version 330 core\n#if __VERSION__ < 450\n#error OldVersion\n#endif\n' +
+      'layout(location=0) out vec4 c;\nuniform sampler2D tex;\nvoid main(){c=texture(tex,vec2(0.0));}\n';
+    const configure = glsl => projectSettings(path.join(dir, '.shadertools.json'), { glsl });
+    writeFileSync(file, text);
+    configure({});
+    notify('textDocument/didOpen', { textDocument: { uri, languageId: 'glsl', version: 1, text } });
+    try {
+      assert.ok((await errors(uri)).some(d => d.message.includes('OldVersion')));
+      const version = { version: 450, profile: 'Core' };
+      configure({ version });
+      assert.ok((await errors(uri)).some(d => d.message.includes('binding')));
+      configure({ version, autoMapBindings: true });
+      assert.deepEqual(await errors(uri), []);
+      configure({});
+      assert.ok((await errors(uri)).some(d => d.message.includes('OldVersion')));
+    } finally { notify('textDocument/didClose', { textDocument: { uri } }); }
+  });
+  if (major >= 2) await test('saved preambles refresh unsaved shaders, including atomic file replacements', async () => {
+    const dir = path.join(temporary, 'preambles');
+    mkdirSync(path.join(dir, 'src'), { recursive: true });
+    const preamble = path.join(dir, 'engine.inc');
+    const file = path.join(dir, 'src', 'main.frag');
+    const uri = pathToFileURL(file).href;
+    const text = '#if ENGINE_VALUE != 42\n#error WrongEngineValue\n#endif\nvoid main() {}\n';
+    writeFileSync(preamble, '#version 450\n#define ENGINE_VALUE 41\n');
+    writeFileSync(file, '#version 450\n#error StaleDiskCopy\n');
+    projectSettings(path.join(dir, '.shadertools.json'), { glsl: { preamble: 'engine.inc' } });
+    notify('textDocument/didOpen', { textDocument: { uri, languageId: 'glsl', version: 1, text } });
+    const waitFor = async expected => {
+      const deadline = Date.now() + 7000;
+      for (;;) {
+        const messages = (await errors(uri)).map(d => d.message);
+        if (expected ? messages.some(m => m.includes(expected)) : !messages.length) return;
+        if (Date.now() >= deadline) assert.fail(JSON.stringify({ expected, messages }));
+        await sleep(120);
+      }
+    };
+    try {
+      await waitFor('WrongEngineValue');
+      writeFileSync(preamble, '#version 450\n#define ENGINE_VALUE 42\n');
+      await waitFor(null);
+      writeFileSync(preamble + '.tmp', '#version 450\n#define ENGINE_VALUE 43\n');
+      renameSync(preamble + '.tmp', preamble);
+      await waitFor('WrongEngineValue');
+      const waitForPreamble = async hasError => {
+        const deadline = Date.now() + 7000;
+        for (;;) {
+          const items = published.get(preamble.toLowerCase());
+          if (items && (hasError ? items.some(d => d.message.includes('BadPreamble')) : !items.length)) return;
+          if (Date.now() >= deadline) assert.fail(JSON.stringify({ hasError, items }));
+          await sleep(100);
+        }
+      };
+      writeFileSync(preamble, '#version 450\n#error BadPreamble\n');
+      await waitForPreamble(true);
+      writeFileSync(preamble, '#version 450\n#define ENGINE_VALUE 42\n');
+      await waitForPreamble(false);
+      await waitFor(null);
+    } finally { notify('textDocument/didClose', { textDocument: { uri } }); }
+  });
+  if (major >= 2) await test('HLSL preamble comes from the nested configuration and can be cleared', async () => {
+    const dir = path.join(temporary, 'hlsl-preamble');
+    mkdirSync(path.join(dir, 'src'), { recursive: true });
+    const file = path.join(dir, 'src', 'main.ps.hlsl');
+    const uri = pathToFileURL(file).href;
+    const text = '#ifndef ENGINE_FEATURE\n#error MissingFeature\n#endif\nfloat4 main() : SV_Target { return 1.0; }\n';
+    writeFileSync(file, text);
+    writeFileSync(path.join(dir, 'engine.inc'), '#define ENGINE_FEATURE 1\n');
+    projectSettings(path.join(dir, '.shadertools.json'), { hlsl: { preamble: 'engine.inc' } });
+    notify('textDocument/didOpen', { textDocument: { uri, languageId: 'hlsl', version: 1, text } });
+    try {
+      assert.deepEqual(await errors(uri), []);
+      projectSettings(path.join(dir, 'src', '.shadertools.json'), { hlsl: { preamble: '' } });
+      assert.ok((await errors(uri)).some(d => d.message.includes('MissingFeature')));
+    } finally { notify('textDocument/didClose', { textDocument: { uri } }); }
+  });
+  if (major > 2 || (major === 2 && minor >= 1)) await test('HLSL angle include resolves to its Unicode path exactly once', async () => {
+    const dir = path.join(temporary, 'hlsl-navigation');
+    mkdirSync(path.join(dir, 'include'), { recursive: true });
+    const header = path.join(dir, 'include', 'tint ü.hlsli');
+    const file = path.join(dir, 'main.ps.hlsl');
+    const uri = pathToFileURL(file).href;
+    const text = '#include <tint ü.hlsli>\nfloat4 main() : SV_Target { return tint(); }\n';
+    writeFileSync(header, 'float4 tint() { return 1.0; }\n');
+    writeFileSync(file, text);
+    projectSettings(path.join(dir, '.shadertools.json'), { includes: ['include'] });
+    notify('textDocument/didOpen', { textDocument: { uri, languageId: 'hlsl', version: 1, text } });
+    try {
+      const response = await request('textDocument/definition', { textDocument: { uri }, position: { line: 0, character: 18 } });
+      assert.deepEqual(response.result?.map(link => fileURLToPath(link.targetUri ?? link.uri)), [header]);
+    } finally { notify('textDocument/didClose', { textDocument: { uri } }); }
   });
   await test('optional absent include and remapping paths preserve valid document settings', async () => {
     const directory = path.join(temporary, 'optional-project'), include = path.join(directory, 'includes');

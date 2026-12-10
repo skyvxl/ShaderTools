@@ -87,7 +87,9 @@ For the navigation bar, open `triangle.vert`, switch to an HLSL tab, then open `
 
 For argument hints, declare `float example(float first, int second);` and type `example(3.3, 2` in a function body. `first:` should appear when you enter `3`, and `second:` when you enter `2`, without waiting for `)`. Deleting `2` should remove only `second:`. This sequence, an empty argument with a closing parenthesis, and parameter renames at both call sites were checked in a separate VS 2022 test profile for 0.2.4. Unit tests also cover nested and multiline calls. Repeat these checks when changing hint handling.
 
-Automated tests do not cover the whole editor. The latest Ctrl+click handler still needs a live mouse test; earlier GLSL highlighting, folding and hints were checked in VS 2022. HLSL may use the separate HLSL Tools editor; see the BasicShaders README for its configuration.
+For navigation, declare `float shade(float scalar)` and `float shade(vec2 coords)` in a fragment shader. Press F12 on `shade(uv)` where `uv` is a `vec2`. If the server returns both declarations, use the arrow keys and Enter to choose one. Check that F12 on a quoted include opens its file directly. Both F12 cases were verified in isolated VS 2022 and VS 2026 profiles for 0.3.0. Repeat with Ctrl+click to test the mouse gesture separately.
+
+HLSL may use the separate HLSL Tools editor. See the BasicShaders README for its configuration.
 
 ## Project-scoped analysis
 
@@ -97,7 +99,11 @@ The bridge routes document requests to their owning process, combines symbol sea
 
 ## Bundled server
 
-The VSIX includes the three native files from the [shader-language-server v1.6.2 Windows x64 release](https://github.com/antaalt/shader-sense/releases/tag/v1.6.2). The build verifies each checked-in file against the SHA-256 pins in `scripts/server-release.psd1` and checks the server's reported version. If a file is missing or has changed, `scripts/acquire-server.ps1` downloads the release ZIP, verifies its digest and contents, then installs the verified files. To restore from a local copy, run:
+The VSIX includes the three native files from the [shader-language-server v2.1.0 Windows x64 release](https://github.com/antaalt/shader-sense/releases/tag/v2.1.0). The build verifies each checked-in file against the SHA-256 pins in `scripts/server-release.psd1` and checks the server's reported version. If a file is missing or has changed, `scripts/acquire-server.ps1` downloads the release ZIP, verifies its digest and contents, then installs the verified files.
+
+The bridge reads `serverInfo.version` during LSP initialization. For 2.x it translates variant and dependency tree fields between the editor's `url` and the server's `uri`. The custom server setting also supports 1.6.2. Existing variant files need no changes. To check either server, pass `--server <path-to-exe>` to both Node test commands above.
+
+To restore the bundled server from a local archive, run the following command.
 
 ```powershell
 .\scripts\acquire-server.ps1 -ArchivePath .\shader-language-server-x86_64-pc-windows-msvc.zip

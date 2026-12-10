@@ -8,6 +8,39 @@ namespace ShaderTools.Tests;
 public sealed class RelayLifecycleTests
 {
     [Fact]
+    public async Task ReloadCannotReplayAnIncrementalEditBeforeTheRelayForwardsIt()
+    {
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var writer = new SemaphoreSlim(1, 1);
+        var positions = new PositionEncodingConverter();
+        var client = new AsyncByteStream();
+        var server = new AsyncByteStream();
+        var relay = new LspRelay(new ProtocolAdapter("", _ => new JObject()), positions: positions, serverWriter: writer);
+        positions.ProcessClientMessage(JObject.Parse("""
+            {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/s.frag","text":"ab","version":1}}}
+            """));
+        await writer.WaitAsync(lifetime.Token);
+        await LspFraming.WriteAsync(client, JObject.Parse("""
+            {"method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///C:/s.frag","version":2},
+             "contentChanges":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"text":"x"}]}}
+            """), lifetime.Token);
+        Task running = relay.RunAsync(client, new AsyncByteStream(), server, new AsyncByteStream(), lifetime.Token);
+        try
+        {
+            Assert.Equal("ab", Assert.Single(positions.CaptureOpenDocuments()).Text);
+            writer.Release();
+            var forwarded = await LspFraming.ReadAsync(server, lifetime.Token);
+            Assert.Equal("x", (string?)forwarded?.SelectToken("params.contentChanges[0].text"));
+            Assert.Equal("axb", Assert.Single(positions.CaptureOpenDocuments()).Text);
+        }
+        finally
+        {
+            client.Complete();
+            await running.WaitAsync(lifetime.Token);
+        }
+    }
+
+    [Fact]
     public async Task InspectionUsesOfficialDependencyTreeAndBridgeSnapshot()
     {
         string root = Path.GetTempPath();

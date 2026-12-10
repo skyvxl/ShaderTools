@@ -122,7 +122,36 @@
         "preamble": {
           "type": "string",
           "default": "",
-          "description": "Optional file prepended to every GLSL shader, resolved relative to this settings file."
+          "description": "File prepended to GLSL shaders, relative to this settings file. Put #version first in the preamble and omit it from the shader. An empty string clears an inherited path."
+        },
+        "version": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional override for the shader's #version directive.",
+          "properties": {
+            "version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "description": "GLSL version to force, such as 460. Omit this field to use the shader's #version directive."
+            },
+            "profile": {
+              "type": "string",
+              "enum": ["None", "Core", "Compatibility", "Es"],
+              "default": "Core",
+              "description": "GLSL profile used when a GLSL version is forced."
+            }
+          }
+        },
+        "autoMapBindings": {
+          "type": "boolean",
+          "default": false,
+          "description": "Assign bindings automatically to resources without an explicit binding."
+        },
+        "autoMapLocations": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow glslang to assign missing input and output locations. For Vulkan, verify the resulting SPIR-V or use explicit locations."
         }
       }
     },
@@ -155,6 +184,11 @@
           "type": "boolean",
           "default": false,
           "description": "Allow SPIR-V syntax and compilation behavior for HLSL."
+        },
+        "preamble": {
+          "type": "string",
+          "default": "",
+          "description": "Optional file prepended to HLSL shaders, resolved relative to this settings file. An empty string clears an inherited path."
         }
       }
     }
