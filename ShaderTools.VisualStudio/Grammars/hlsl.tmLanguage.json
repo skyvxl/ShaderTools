@@ -347,6 +347,11 @@
                     "match": "\\b(min16float|min10float|min16int|min12int|min16uint)\\b"
                 },
                 {
+                    "comment": "packed 8-bit integer types",
+                    "name": "storage.type.hlsl",
+                    "match": "\\bu?int8_t4_packed\\b"
+                },
+                {
                     "comment": "scalar Types 6.0",
                     "name": "storage.type.sm60.hlsl",
                     "match": "\\b(uint64_t|int64_t|uint32_t|int32_t)\\b"

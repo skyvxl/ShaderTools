@@ -14,6 +14,9 @@ namespace ShaderTools.Bridge
     {
         private static int Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--apply-visual-assist" && int.TryParse(args[1], out int major) && major is 17 or 18)
+                return VisualAssistWorker.Run(major);
+
             Console.SetError(new StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
             try { return RunAsync(args).GetAwaiter().GetResult(); }
             catch (Exception ex) { Log("Cannot run shader server: " + ex.Message); return 1; }

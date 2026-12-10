@@ -190,6 +190,40 @@ public sealed class HighlightingTests
         AssertKinds(tokens, "mat", ShaderTokenKind.GlobalVariable, ShaderTokenKind.GlobalVariable);
     }
 
+    [Theory]
+    [InlineData("uint8_t", false, ShaderTokenKind.Keyword)]
+    [InlineData("i16vec3", false, ShaderTokenKind.Type)]
+    [InlineData("u32vec4", false, ShaderTokenKind.Type)]
+    [InlineData("f16vec2", false, ShaderTokenKind.Type)]
+    [InlineData("f32mat3", false, ShaderTokenKind.Type)]
+    [InlineData("f16mat2x3", false, ShaderTokenKind.Type)]
+    [InlineData("float16_t", true, ShaderTokenKind.Keyword)]
+    [InlineData("int32_t4", true, ShaderTokenKind.Type)]
+    [InlineData("float16_t3x3", true, ShaderTokenKind.Type)]
+    [InlineData("uint8_t4_packed", true, ShaderTokenKind.Type)]
+    public void ExplicitTypesColorDeclarationsConstructorsAndLocals(string type, bool hlsl, ShaderTokenKind kind)
+    {
+        var tokens = Classified($"void fn({type} input) {{ {type} value = {type}(input); value = input; }}", hlsl);
+        AssertKinds(tokens, type, kind, kind, kind);
+        AssertKinds(tokens, "value", ShaderTokenKind.LocalVariable, ShaderTokenKind.LocalVariable);
+        AssertKinds(tokens, "input", ShaderTokenKind.Parameter, ShaderTokenKind.Parameter, ShaderTokenKind.Parameter);
+    }
+
+    [Theory]
+    [InlineData("f16vec5", false)]
+    [InlineData("f32mat1x2", false)]
+    [InlineData("float16_t3", false)]
+    [InlineData("uint8_t4_packed", false)]
+    [InlineData("f32mat3", true)]
+    [InlineData("uint8_t", true)]
+    [InlineData("int16_t4x5", true)]
+    [InlineData("float16_t3Value", true)]
+    public void SimilarNamesRemainAvailableAsIdentifiers(string name, bool hlsl)
+    {
+        var tokens = Classified($"float {name}; void fn() {{ {name} = 1; }}", hlsl);
+        AssertKinds(tokens, name, ShaderTokenKind.GlobalVariable, ShaderTokenKind.GlobalVariable);
+    }
+
     [Fact]
     public void ParameterArraySizeIsAReferenceRatherThanTheParameterName()
     {

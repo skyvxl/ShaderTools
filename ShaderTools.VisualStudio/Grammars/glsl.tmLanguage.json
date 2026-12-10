@@ -191,10 +191,11 @@
     },
     "function_calls": {
       "patterns": [
+        { "include": "#explicit_numeric_types" },
         {
           "comment": "function/method calls",
           "name": "meta.function.call.glsl",
-          "begin": "\\b((?!(?:[iu]64vec[2-4]|u?int64_t|(?:[buid]?vec|mat|float|double|uint|int|bool)(?:[1-4][1-4]?)?)\\b)[a-zA-Z_][a-zA-Z0-9_]*)(?=[\\s]*\\()",
+          "begin": "\\b((?!(?:[buid]?vec|mat|float|double|uint|int|bool)(?:[1-4][1-4]?)?\\b)[a-zA-Z_][a-zA-Z0-9_]*)(?=[\\s]*\\()",
           "beginCaptures": {
             "1": {
               "name": "entity.name.function.glsl"
@@ -333,19 +334,24 @@
         }
       ]
     },
+    "explicit_numeric_types": {
+      "name": "storage.type.glsl",
+      "match": "\\b(?:u?int(?:8|16|32|64)_t|float(?:16|32|64)_t|[iu](?:8|16|32|64)vec[2-4]|f(?:16|32|64)(?:vec[2-4]|mat[2-4](?:x[2-4])?))\\b"
+    },
     "types": {
       "comment": "types",
       "name": "storage.type.glsl",
       "patterns": [
+        { "include": "#explicit_numeric_types" },
         {
           "comment": "scalar Types",
           "name": "storage.type.glsl",
-          "match": "\\b(bool|int|uint|float|double|u?int64_t)\\b"
+          "match": "\\b(bool|int|uint|float|double)\\b"
         },
         {
           "comment": "vector/matrix types",
           "name": "storage.type.glsl",
-          "match": "\\b([biud]?(vec|mat)[1-4](x[1-4])?|[iu]64vec[2-4])\\b"
+          "match": "\\b([biud]?(vec|mat)[1-4](x[1-4])?)\\b"
         },
         {
           "comment": "legacy sampler type",

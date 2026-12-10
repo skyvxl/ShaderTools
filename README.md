@@ -69,6 +69,14 @@ Global settings are under **Tools > Options > Shader Tools > General**. Project 
 
 **Use C++ colors for shaders** uses Visual Assist colors when available, or the current C++ colors otherwise. Turn it off to use TextMate colors. Classification uses declarations in the current document, so some symbols from includes or macros may keep the default color.
 
+Both color modes recognize explicit-width types, including GLSL `i16vec3` and `f16mat2x3`, and HLSL `float16_t3` and `uint8_t4_packed`.
+
+If you use Visual Assist, turn on **Enable Visual Assist in shaders** under **Tools > Options > Shader Tools > General**. Close all instances of that VS version and reopen your project. Shader Tools applies the change after VS exits so VA can finish saving its own settings first.
+
+To check it, open a shader, select several lines and run **VAssistX > Tools > Sort Selected Lines**. If the command is greyed out in a shader tab that VS restored at startup, close the tab and reopen the shader after Visual Assist has loaded.
+
+The option is off by default. It enables basic VA features such as snippets and matching-word highlighting in GLSL and HLSL, and allows VA to run in other secondary file types in that VS version. Turning it off follows the same close-and-reopen procedure and restores the previous restriction. [Visual Assist documentation](https://www.wholetomato.com/kb/e/enable-visual-assist-in-file-types-with-custom-language-service)
+
 For formatting, the extension looks for clang-format in the VS installation and `PATH`. You can also set **clang-format directory** and restart the language server. A project `.clang-format` file is handled by the formatter.
 
 ## HLSL Tools compatibility

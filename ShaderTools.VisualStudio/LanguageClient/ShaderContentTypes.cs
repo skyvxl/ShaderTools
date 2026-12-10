@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
 using System.IO;
+using System.Linq;
 
 namespace ShaderTools.VisualStudio.LanguageClient
 {
@@ -21,6 +22,10 @@ namespace ShaderTools.VisualStudio.LanguageClient
         [Export, Name(Wgsl), BaseDefinition(Base)] public static ContentTypeDefinition WgslDefinition;
         private static readonly HashSet<string> GlslExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         { ".glsl", ".vert", ".frag", ".geom", ".comp", ".tesc", ".tese", ".gs", ".vsh", ".fsh", ".gsh", ".mesh", ".task", ".rgen", ".rint", ".rahit", ".rchit", ".rmiss", ".rcall" };
+        private static readonly HashSet<string> HlslExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        { ".hlsl", ".hlsli", ".fx", ".fxh" };
+        internal static IEnumerable<string> GlslAndHlslExtensions => GlslExtensions.Concat(HlslExtensions);
+
         public static string ForPath(string path)
         {
             string extension = Path.GetExtension(path ?? "");
@@ -29,7 +34,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
                 return Glsl;
             }
 
-            if (ShaderOptions.Current.EnableHlsl && (extension.Equals(".hlsl", StringComparison.OrdinalIgnoreCase) || extension.Equals(".hlsli", StringComparison.OrdinalIgnoreCase) || extension.Equals(".fx", StringComparison.OrdinalIgnoreCase) || extension.Equals(".fxh", StringComparison.OrdinalIgnoreCase)))
+            if (ShaderOptions.Current.EnableHlsl && HlslExtensions.Contains(extension))
             {
                 return Hlsl;
             }

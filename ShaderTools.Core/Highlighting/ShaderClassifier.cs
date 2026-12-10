@@ -382,7 +382,7 @@ public static class ShaderClassifier
         private static readonly HashSet<string> ScalarKeywords = new HashSet<string>(StringComparer.Ordinal)
         {
             "void", "bool", "int", "uint", "float", "double", "half", "short", "ushort", "long", "ulong", "char",
-            "int64_t", "uint64_t",
+            "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float16_t", "float32_t", "float64_t",
         };
 
         private static readonly HashSet<string> Keywords = new HashSet<string>(StringComparer.Ordinal)
@@ -407,7 +407,17 @@ public static class ShaderClassifier
             "StructuredBuffer", "RWStructuredBuffer", "AppendStructuredBuffer", "ConsumeStructuredBuffer", "ConstantBuffer", "Texture1D",
             "Texture1DArray", "Texture2D", "Texture2DArray", "Texture2DMS", "Texture2DMSArray", "Texture3D", "TextureCube",
             "TextureCubeArray", "RWTexture1D", "RWTexture1DArray", "RWTexture2D", "RWTexture2DArray", "RWTexture3D", "RaytracingAccelerationStructure",
+            "int8_t4_packed", "uint8_t4_packed",
         };
+
+        private static readonly string[] GlslVectorPrefixes = ["vec", "dvec", "bvec", "ivec", "uvec"];
+        private static readonly string[] GlslMatrixPrefixes = ["mat", "dmat"];
+        private static readonly string[] ExplicitGlslVectorPrefixes = [
+            "i8vec", "u8vec", "i16vec", "u16vec", "i32vec", "u32vec", "i64vec", "u64vec", "f16vec", "f32vec", "f64vec"];
+        private static readonly string[] ExplicitGlslMatrixPrefixes = ["f16mat", "f32mat", "f64mat"];
+        private static readonly string[] HlslNumericPrefixes = [
+            "bool", "int", "uint", "dword", "half", "float", "double", "min16float", "min10float", "min16int", "min12int", "min16uint",
+            "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float16_t", "float32_t", "float64_t"];
 
         private readonly List<Token> tokens;
         private readonly bool hlsl;
@@ -458,7 +468,7 @@ public static class ShaderClassifier
                 {
                     token.Kind = ShaderTokenKind.ControlKeyword;
                 }
-                else if (ScalarKeywords.Contains(token.Text) || Keywords.Contains(token.Text))
+                else if (IsScalarKeyword(token.Text) || Keywords.Contains(token.Text))
                 {
                     token.Kind = ShaderTokenKind.Keyword;
                 }
@@ -1210,18 +1220,18 @@ public static class ShaderClassifier
                 return true;
             }
 
-            if (IsGlslVectorOrMatrix(value) ||
-                (!hlsl && value is ("i64vec2" or "i64vec3" or "i64vec4" or "u64vec2" or "u64vec3" or "u64vec4")))
+            if (IsGlslVectorOrMatrix(value, GlslVectorPrefixes, GlslMatrixPrefixes))
             {
                 return true;
             }
 
-            return hlsl && (ExactHlslTypes.Contains(value) || IsHlslVectorOrMatrix(value));
+            return hlsl ? ExactHlslTypes.Contains(value) || IsHlslVectorOrMatrix(value)
+                : IsGlslVectorOrMatrix(value, ExplicitGlslVectorPrefixes, ExplicitGlslMatrixPrefixes);
         }
 
-        private static bool IsGlslVectorOrMatrix(string value)
+        private static bool IsGlslVectorOrMatrix(string value, string[] vectorPrefixes, string[] matrixPrefixes)
         {
-            foreach (string? prefix in new[] { "vec", "dvec", "bvec", "ivec", "uvec" })
+            foreach (string prefix in vectorPrefixes)
             {
                 if (value.StartsWith(prefix, StringComparison.Ordinal))
                 {
@@ -1229,7 +1239,7 @@ public static class ShaderClassifier
                 }
             }
 
-            foreach (string? prefix in new[] { "mat", "dmat" })
+            foreach (string prefix in matrixPrefixes)
             {
                 if (value.StartsWith(prefix, StringComparison.Ordinal))
                 {
@@ -1242,15 +1252,12 @@ public static class ShaderClassifier
 
         private static bool IsHlslVectorOrMatrix(string value)
         {
-            string[] prefixes = new[] { "bool", "int", "uint", "dword", "half", "float", "double", "min16float", "min10float", "min16int", "min12int", "min16uint" };
-            foreach (string? prefix in prefixes)
+            foreach (string prefix in HlslNumericPrefixes)
             {
-                if (!value.StartsWith(prefix, StringComparison.Ordinal) || value.Length == prefix.Length)
+                if (IsDimensionSuffix(value, prefix.Length, '1') && value.StartsWith(prefix, StringComparison.Ordinal))
                 {
-                    continue;
+                    return true;
                 }
-
-                return IsDimensionSuffix(value, prefix.Length, '1');
             }
 
             return false;
@@ -1286,9 +1293,12 @@ public static class ShaderClassifier
             return false;
         }
 
+        private bool IsScalarKeyword(string value) =>
+            ScalarKeywords.Contains(value) || (!hlsl && value is ("int8_t" or "uint8_t"));
+
         private bool IsTypeLike(Token token)
         {
-            return token.Kind == ShaderTokenKind.Type || ScalarKeywords.Contains(token.Text) || customTypes.Contains(token.Text);
+            return token.Kind == ShaderTokenKind.Type || IsScalarKeyword(token.Text) || customTypes.Contains(token.Text);
         }
 
         private bool IsPrecededByDot(int index)

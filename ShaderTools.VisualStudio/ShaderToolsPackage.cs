@@ -29,6 +29,7 @@ namespace ShaderTools.VisualStudio
         private ShaderNavigationBarManager navigationBars;
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
         {
+            ShaderOptions.ResumeVisualAssistRegistration();
             await ShaderCommands.InitializeAsync(this);
             object selectionService = await GetServiceAsync(typeof(SVsShellMonitorSelection));
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);

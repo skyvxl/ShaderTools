@@ -15,5 +15,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\ShaderTools.VisualStudio\Editor\ShaderNavigationBarRegistration.cs" Link="Editor\ShaderNavigationBarRegistration.cs" />
+    <Compile Include="..\ShaderTools.VisualStudio\Services\VisualAssistRegistration.cs" Link="Services\VisualAssistRegistration.cs" />
   </ItemGroup>
 </Project>

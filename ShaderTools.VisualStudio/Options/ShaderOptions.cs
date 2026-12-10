@@ -1,10 +1,15 @@
 using Microsoft.VisualStudio.Shell;
+using Microsoft.Win32;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
+using ShaderTools.VisualStudio.LanguageClient;
+using ShaderTools.VisualStudio.Services;
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
@@ -24,6 +29,10 @@ namespace ShaderTools.VisualStudio.Options
         public static string SettingsDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShaderTools");
         public static string SettingsPath => Path.Combine(SettingsDirectory, "server-settings.json");
         private static string PreferencesPath => Path.Combine(SettingsDirectory, "preferences.json");
+        private static readonly int VsMajor = FileVersionInfo.GetVersionInfo(System.Windows.Forms.Application.ExecutablePath).FileMajorPart;
+        private static string VisualAssistKey => VisualAssistRegistration.ProfilePrefix + VsMajor;
+        private static Process visualAssistWorker;
+        private bool appliedVisualAssist;
 
         [Category("Languages"), DisplayName("Enable HLSL"), Description("Use Shader Tools for HLSL files. Turn off to use another HLSL editor; reopen files after changing this."), DefaultValue(true)]
         public bool EnableHlsl { get; set; } = true;
@@ -37,6 +46,10 @@ namespace ShaderTools.VisualStudio.Options
         public bool FadeInactiveCode { get; set; } = true;
         [Category("Editor"), DisplayName("Use C++ colors for shaders"), Description("Use Visual Assist colors when available, otherwise the current theme's C++ colors, for GLSL/HLSL declarations and references. Turn off to use TextMate colors."), DefaultValue(true)]
         public bool UseCppColors { get; set; } = true;
+        [Category("Editor"), DisplayName("Enable Visual Assist in shaders"), DefaultValue(false),
+            DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden),
+            Description("Enable basic Visual Assist features in GLSL and HLSL. This also allows VA in secondary file types. Close all windows of this Visual Studio version and reopen it to apply.")]
+        public bool EnableVisualAssist { get; set; }
         [Category("Analysis"), DisplayName("Compiler diagnostics"), DefaultValue(true)]
         public bool Validate { get; set; } = true;
         [Category("Analysis"), DisplayName("Discover include context automatically"), DefaultValue(true)]
@@ -57,7 +70,60 @@ namespace ShaderTools.VisualStudio.Options
         public override void LoadSettingsFromStorage()
         {
             base.LoadSettingsFromStorage();
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(VisualAssistKey);
+                EnableVisualAssist = appliedVisualAssist = VisualAssistRegistration.IsEnabled(key);
+            }
+            catch (Exception ex) when (IsVisualAssistSettingsError(ex))
+            {
+                Trace.WriteLine("Shader Tools could not read Visual Assist settings: " + ex.Message);
+            }
             current = this;
+        }
+
+        private static bool IsVisualAssistSettingsError(Exception ex) => ex is IOException or InvalidDataException
+            or UnauthorizedAccessException or System.Security.SecurityException or JsonException or Win32Exception;
+
+        internal static void ResumeVisualAssistRegistration()
+        {
+            try
+            {
+                var log = Path.Combine(SettingsDirectory, "visual-assist-" + VsMajor + ".log");
+                if (File.Exists(log))
+                {
+                    ShaderOutput.Log("Visual Assist registration: " + File.ReadAllText(log));
+                    File.Delete(log);
+                }
+                ScheduleVisualAssist(null);
+            }
+            catch (Exception ex) when (IsVisualAssistSettingsError(ex))
+            {
+                ShaderOutput.Log("Could not resume Visual Assist registration: " + ex.Message);
+            }
+        }
+
+        private static void ScheduleVisualAssist(bool? enabled)
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(VisualAssistKey, writable: true);
+            if (key == null)
+            {
+                if (enabled == true)
+                    throw new IOException("Install and open Visual Assist in this version of Visual Studio first.");
+                return;
+            }
+            VisualAssistRegistration.Schedule(key, enabled, new[] { ShaderContentTypes.Glsl, ShaderContentTypes.Hlsl },
+                ShaderContentTypes.GlslAndHlslExtensions.ToArray(), StartVisualAssistWorker);
+        }
+
+        private static void StartVisualAssistWorker()
+        {
+            if (visualAssistWorker != null && !visualAssistWorker.HasExited)
+                return;
+            visualAssistWorker?.Dispose();
+            var directory = Path.GetDirectoryName(typeof(ShaderOptions).Assembly.Location);
+            visualAssistWorker = Process.Start(new ProcessStartInfo(Path.Combine(directory, "Bridge", "ShaderTools.Bridge.exe"),
+                "--apply-visual-assist " + VsMajor) { UseShellExecute = false, CreateNoWindow = true });
         }
 
         protected override void OnApply(PageApplyEventArgs e)
@@ -68,6 +134,20 @@ namespace ShaderTools.VisualStudio.Options
                 _=System.Windows.Forms.MessageBox.Show("Check the custom server path and clang-format directory. Leave them empty to use automatic discovery.", "Shader Tools");
                 e.ApplyBehavior = ApplyKind.Cancel;
                 return;
+            }
+            if (EnableVisualAssist != appliedVisualAssist)
+            {
+                try
+                {
+                    ScheduleVisualAssist(EnableVisualAssist);
+                    appliedVisualAssist = EnableVisualAssist;
+                }
+                catch (Exception ex) when (IsVisualAssistSettingsError(ex))
+                {
+                    _ = System.Windows.Forms.MessageBox.Show(ex.Message, "Shader Tools");
+                    e.ApplyBehavior = ApplyKind.Cancel;
+                    return;
+                }
             }
             base.OnApply(e);
             current = this;

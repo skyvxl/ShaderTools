@@ -11,4 +11,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="..\ShaderTools.Core\ShaderTools.Core.csproj" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\ShaderTools.VisualStudio\Services\VisualAssistRegistration.cs" Link="VisualAssistRegistration.cs" />
+  </ItemGroup>
 </Project>
