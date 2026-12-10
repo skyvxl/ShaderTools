@@ -63,6 +63,51 @@ public sealed class RelayLifecycleTests
     }
 
     [Fact]
+    public async Task HeaderInspectionSeparatesVariantProjectAndStageOverrides()
+    {
+        const string root = "file:///C:/project/main.frag";
+        var settings = JObject.Parse("""
+            {"defines":{"QUALITY":"2","FOG":"1"},"stageDefine":{"fragment":{"QUALITY":"3"}}}
+            """);
+        var adapter = new ProtocolAdapter("", _ => settings, compilationRoot: _ => root);
+        await using var session = new Session(adapter: adapter);
+        await session.SendClient(JObject.Parse("""
+            {"method":"textDocument/didChangeShaderVariant","params":{"shaderVariant":{
+              "url":"file:///C:/project/main.frag","stage":"fragment","defines":{"QUALITY":"0","FOG":"0","DEBUG":"1"}}}}
+            """));
+        await session.ReadServer();
+        var request = Request(5, "shaderTools/compilationContext");
+        request.SelectToken("params.textDocument")!["uri"] = "file:///C:/shared/fog.glsl";
+        await session.SendClient(request);
+        var tree = await session.ReadServer();
+        await session.SendServer(new JObject { ["id"] = tree["id"], ["result"] = new JObject() });
+        var context = (await session.ReadClient())["result"]!;
+        Assert.Equal(root, (string?)context["rootUri"]);
+        Assert.Equal("2", (string?)context.SelectToken("projectDefines.QUALITY"));
+        Assert.Equal("3", (string?)context.SelectToken("stageDefines.QUALITY"));
+        Assert.Equal("3", (string?)context.SelectToken("defines.QUALITY"));
+        Assert.Equal("1", (string?)context.SelectToken("defines.FOG"));
+        Assert.Equal("1", (string?)context.SelectToken("defines.DEBUG"));
+        Assert.Null(context.SelectToken("projectDefines.DEBUG"));
+        Assert.Null(settings["rootUri"]);
+    }
+
+    [Fact]
+    public async Task PendingBranchQueryCannotOutliveItsVariant()
+    {
+        await using var session = new Session();
+        await session.SendClient(Request(1, "textDocument/requiredDefines"));
+        var query = await session.ReadServer();
+        await session.SendClient(JObject.Parse("""
+            {"method":"textDocument/didChangeShaderVariant","params":{"shaderVariant":null}}
+            """));
+        await session.ReadServer();
+        await session.SendServer(new JObject { ["id"] = query["id"], ["result"] = new JArray() });
+        var reply = await session.ReadClient();
+        Assert.Equal(-32801, (int)reply.SelectToken("error.code")!);
+    }
+
+    [Fact]
     public async Task ServerEofDuringExitWriteDoesNotRequestRecovery()
     {
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(3));

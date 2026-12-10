@@ -18,6 +18,14 @@
     "includes": ["include"]
   },
   {
+    "name": "Debug color",
+    "file": "shaders/branches.frag",
+    "entryPoint": "main",
+    "stage": "fragment",
+    "defines": { "DEBUG_COLOR": "1" },
+    "includes": []
+  },
+  {
     "name": "HLSL vertex",
     "file": "shaders/triangle.vs.hlsl",
     "entryPoint": "main",

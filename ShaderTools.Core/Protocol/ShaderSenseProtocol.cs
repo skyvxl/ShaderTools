@@ -11,15 +11,17 @@ public sealed class ShaderSenseProtocol
         RegexOptions.CultureInvariant);
     private readonly bool usesUri;
 
-    private ShaderSenseProtocol(string? version, bool usesUri)
+    private ShaderSenseProtocol(string? version, Version? parsed)
     {
         Version = version;
-        this.usesUri = usesUri;
+        usesUri = parsed?.Major == 2;
+        SupportsRequiredDefines = parsed is { Major: 2, Minor: >= 1 };
     }
 
     public string? Version { get; }
+    public bool SupportsRequiredDefines { get; }
 
-    public static ShaderSenseProtocol Legacy { get; } = new ShaderSenseProtocol(null, false);
+    public static ShaderSenseProtocol Legacy { get; } = new ShaderSenseProtocol(null, null);
 
     public static ShaderSenseProtocol FromInitializeReply(JObject reply)
     {
@@ -27,7 +29,7 @@ public sealed class ShaderSenseProtocol
         if (reportedVersion?.Type != JTokenType.String) { return Legacy; }
         var match = VersionPattern.Match(((string)reportedVersion!).Trim());
         return match.Success && System.Version.TryParse(match.Groups[2].Value, out var version)
-            ? new ShaderSenseProtocol(match.Groups[1].Value, version.Major == 2)
+            ? new ShaderSenseProtocol(match.Groups[1].Value, version)
             : Legacy;
     }
 

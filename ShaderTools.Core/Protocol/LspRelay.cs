@@ -221,15 +221,16 @@ namespace ShaderTools.Core.Protocol
                         {
                             message["result"] = localFeatures.Execute(editorRequest, token, result["items"] as JArray ?? new JArray()).Value;
                         }
-                        if (completed.SnapshotGeneration != positions.DocumentGeneration)
-                        {
-                            message = RequestLifetime.Error(completed.Id, -32801, "Shader documents or settings changed. Refresh the view.");
-                        }
                     }
                     catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException)
                     {
                         message = RequestLifetime.Error(completed.Id, -32603, ex.Message);
                     }
+                }
+                if (completed != null && (completed.EditorRequest != null || completed.Method == "textDocument/requiredDefines") &&
+                    message["error"] == null && completed.SnapshotGeneration != positions.DocumentGeneration)
+                {
+                    message = RequestLifetime.Error(completed.Id, -32801, "Shader documents or settings changed. Refresh the view.");
                 }
                 JObject? response;
                 try { response = adapter.GetServerRequestResponse(message); }

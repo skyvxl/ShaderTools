@@ -21,13 +21,17 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TextBox detail = new TextBox { Margin = new Thickness(8), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         private CancellationTokenSource refresh;
 
-        public ShaderPreprocessorControl()
+        public ShaderPreprocessorControl(Action inspectBranch)
         {
+            SetResourceReference(ForegroundProperty, VsBrushes.ToolWindowTextKey);
             DockPanel panel = new DockPanel();
-            StackPanel toolbar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8) };
+            WrapPanel toolbar = new WrapPanel { Margin = new Thickness(8) };
             Button reload = new Button { Content = "Inspect active shader", Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(2) };
             reload.Click += (_, __) => BackgroundWork.Run(RefreshAsync, "ShaderTools/Preprocessor");
             _=toolbar.Children.Add(reload);
+            Button branch = new Button { Content = "Inspect branch at caret", Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(2) };
+            branch.Click += (_, __) => inspectBranch();
+            _=toolbar.Children.Add(branch);
             Button settings = new Button { Content = "Project settings", Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(2) };
             settings.Click += (_, __) => ShaderCommands.Run(() => ShaderCommands.EditProjectFileAsync(false));
             _=toolbar.Children.Add(settings);

@@ -7,6 +7,19 @@ namespace ShaderTools.Tests;
 public class ShaderSenseProtocolTests
 {
     [Theory]
+    [InlineData(null, false)]
+    [InlineData("dev", false)]
+    [InlineData("1.6.2", false)]
+    [InlineData("2.0.9", false)]
+    [InlineData("2.1.0", true)]
+    [InlineData("v2.10.0+custom", true)]
+    [InlineData("3.0.0", false)]
+    public void BranchInspectionRequiresAKnownServerProtocol(string? version, bool supported)
+    {
+        Assert.Equal(supported, Protocol(version).SupportsRequiredDefines);
+    }
+
+    [Theory]
     [InlineData("1.6.2", false)]
     [InlineData("2.0.0", true)]
     [InlineData("2.1.0", true)]

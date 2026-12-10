@@ -78,6 +78,8 @@
     <Compile Include="Services\WorkspaceContext.cs" />
     <Compile Include="Services\WorkspaceMonitor.cs" />
     <Compile Include="ToolWindows\ShaderToolsControl.cs" />
+    <Compile Include="ToolWindows\ShaderBranchControl.cs" />
+    <Compile Include="LanguageClient\BranchInspection.cs" />
     <Compile Include="ToolWindows\ShaderPreprocessorControl.cs" />
     <Compile Include="ToolWindows\ShaderToolsWindow.cs" />
   </ItemGroup>

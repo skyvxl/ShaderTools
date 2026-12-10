@@ -97,6 +97,10 @@ internal sealed class ProjectServer : IDisposable
 
     public async Task<JObject> RequestAsync(JObject message, CancellationToken token)
     {
+        if ((string?)message["method"] == "textDocument/requiredDefines" && !protocol.SupportsRequiredDefines)
+        {
+            return RequestLifetime.Error(message["id"]!, -32601, "Branch inspection requires shader-language-server 2.1 or later in the 2.x series.");
+        }
         if (pending.Count >= 256) { throw new IOException("Too many outstanding compiler requests for " + Root); }
         int id = Interlocked.Increment(ref sequence);
         TaskCompletionSource<JObject> reply = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);

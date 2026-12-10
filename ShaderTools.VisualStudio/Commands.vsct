@@ -15,6 +15,7 @@
       <Button guid="guidShaderCommands" id="EditConfiguration" priority="0x0200" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Project settings</ButtonText></Strings></Button>
       <Button guid="guidShaderCommands" id="EditVariants" priority="0x0300" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Edit shader variants</ButtonText></Strings></Button>
       <Button guid="guidShaderCommands" id="Validate" priority="0x0400" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Validate active shader</ButtonText></Strings></Button>
+      <Button guid="guidShaderCommands" id="InspectBranch" priority="0x0450" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Inspect branch at caret</ButtonText></Strings></Button>
       <Button guid="guidShaderCommands" id="Restart" priority="0x0500" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Restart language server</ButtonText></Strings></Button>
       <Button guid="guidShaderCommands" id="ShowOutput" priority="0x0600" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Show server output</ButtonText></Strings></Button>
       <Button guid="guidShaderCommands" id="ShowOptions" priority="0x0700" type="Button"><Parent guid="guidShaderCommands" id="ActionsGroup" /><Strings><ButtonText>Options…</ButtonText></Strings></Button>
@@ -27,6 +28,7 @@
       <IDSymbol name="MainGroup" value="0x1020" /><IDSymbol name="ActionsGroup" value="0x1021" /><IDSymbol name="ShaderMenu" value="0x1030" />
       <IDSymbol name="ShowWindow" value="0x0100" /><IDSymbol name="Restart" value="0x0101" /><IDSymbol name="ShowOutput" value="0x0102" />
       <IDSymbol name="EditConfiguration" value="0x0103" /><IDSymbol name="EditVariants" value="0x0104" /><IDSymbol name="Validate" value="0x0105" /><IDSymbol name="ShowOptions" value="0x0106" />
+      <IDSymbol name="InspectBranch" value="0x0107" />
     </GuidSymbol>
   </Symbols>
 </CommandTable>

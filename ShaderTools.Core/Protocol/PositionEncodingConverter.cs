@@ -3,6 +3,7 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security;
 
 namespace ShaderTools.Core.Protocol
@@ -257,6 +258,7 @@ namespace ShaderTools.Core.Protocol
                 case "textDocument/typeDefinition":
                 case "textDocument/implementation":
                 case "textDocument/references":
+                case "textDocument/requiredDefines":
                     _=TryConvertPosition(parameters["position"] as JObject, text, toServer: true, utf8Bytes: true);
                     break;
                 case "textDocument/completion":
@@ -715,7 +717,11 @@ namespace ShaderTools.Core.Protocol
                     continue;
                 }
 
-                _=TryConvertRange(diagnostic["range"] as JObject, documentText, toServer);
+                // shader-sense marks inactive preprocessor regions as Unnecessary. Their
+                // ranges come directly from the UTF-8 syntax tree, unlike compiler diagnostics.
+                bool inactive = diagnostic["tags"] is JArray tags &&
+                    tags.Any(tag => TryReadNonNegativeInt(tag, out int kind) && kind == 1);
+                _=TryConvertRange(diagnostic["range"] as JObject, documentText, toServer, utf8Bytes: inactive);
                 if (diagnostic["relatedInformation"] is JArray relatedInformation)
                 {
                     foreach (JToken relatedToken in relatedInformation)

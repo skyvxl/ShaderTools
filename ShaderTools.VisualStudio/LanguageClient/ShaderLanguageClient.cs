@@ -43,7 +43,8 @@ namespace ShaderTools.VisualStudio.LanguageClient
         public static event EventHandler ReadyChanged;
         public event EventHandler StateChanged;
         public bool IsReady { get; private set; }
-        public ShaderVariant ActiveVariant { get; private set; }
+        internal VariantSelection Selection { get; private set; } = new VariantSelection(null);
+        public ShaderVariant ActiveVariant => Selection.Active;
         public string WorkspaceRoot { get; private set; } = "";
         public string Status { get; private set; } = "Open a shader to start the language server.";
         public string Name => "Shader Tools";
@@ -113,7 +114,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
             if (!SameRoot(root, WorkspaceRoot))
             {
                 _=Interlocked.Increment(ref variantIntentVersion);
-                ActiveVariant = null;
+                Selection = new VariantSelection(null);
             }
             WorkspaceRoot = root;
             ShaderOptions options = ShaderOptions.Current;
@@ -188,11 +189,11 @@ namespace ShaderTools.VisualStudio.LanguageClient
         public Task OnServerInitializedAsync()
         {
             SetState(true, "Ready · GLSL / HLSL / WGSL");
-            ShaderVariant variant = ActiveVariant;
+            VariantSelection selection = Selection;
             long intent = Interlocked.Read(ref variantIntentVersion);
-            if (variant != null)
+            if (selection.Active != null)
             {
-                BackgroundWork.Run(() => SetVariantCoreAsync(variant, intent, lifetime.Token), "ShaderTools/RestoreVariant");
+                BackgroundWork.Run(() => SetVariantCoreAsync(selection, intent, lifetime.Token), "ShaderTools/RestoreVariant");
             }
 
             return Task.CompletedTask;
@@ -307,11 +308,46 @@ namespace ShaderTools.VisualStudio.LanguageClient
 
         public Task SetVariantAsync(ShaderVariant variant, CancellationToken token)
         {
-            return SetVariantCoreAsync(variant, Interlocked.Increment(ref variantIntentVersion), token);
+            return SetVariantCoreAsync(new VariantSelection(variant), Interlocked.Increment(ref variantIntentVersion), token);
         }
 
-        private async Task SetVariantCoreAsync(ShaderVariant variant, long intent, CancellationToken token)
+        private Task NotifyVariantAsync(ShaderVariant variant) =>
+            NotifyAsync("textDocument/didChangeShaderVariant",
+                new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() });
+
+        internal async Task ApplyBranchAsync(VariantSelection expected, BranchPlan plan,
+            Func<CancellationToken, Task<bool>> isInactive, CancellationToken token)
         {
+            long intent = Interlocked.Read(ref variantIntentVersion);
+            await variantGate.WaitAsync(token);
+            try
+            {
+                if (expected != Selection || intent != Interlocked.Read(ref variantIntentVersion))
+                {
+                    throw new InvalidOperationException("The shader variant changed. Inspect the branch again.");
+                }
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
+                JsonRpc connection = rpc;
+                async Task<bool> CheckAsync(CancellationToken ct)
+                {
+                    bool inactive = await isInactive(ct);
+                    if (intent != Interlocked.Read(ref variantIntentVersion) || connection != rpc || expected != Selection)
+                    {
+                        throw new OperationCanceledException();
+                    }
+                    return inactive;
+                }
+                Task SendAsync(ShaderVariant value) => connection == rpc && expected == Selection
+                    ? NotifyVariantAsync(value) : throw new OperationCanceledException();
+                Selection = await expected.TryBranchAsync(plan, SendAsync, CheckAsync, linked.Token);
+                SetState(IsReady, Status);
+            }
+            finally { _=variantGate.Release(); }
+        }
+
+        private async Task SetVariantCoreAsync(VariantSelection selection, long intent, CancellationToken token)
+        {
+            ShaderVariant variant = selection.Active;
             await variantGate.WaitAsync(token);
             try
             {
@@ -332,15 +368,14 @@ namespace ShaderTools.VisualStudio.LanguageClient
 
                 if (IsReady)
                 {
-                    await NotifyAsync("textDocument/didChangeShaderVariant",
-                    new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() });
+                    await NotifyVariantAsync(variant);
                 }
                 else if (variant != null)
                 {
                     throw new InvalidOperationException("The shader language server is not ready.");
                 }
 
-                ActiveVariant = variant;
+                Selection = selection;
                 SetState(IsReady, Status);
             }
             finally { _=variantGate.Release(); }

@@ -47,6 +47,25 @@ public sealed class PositionEncodingTests : IDisposable
     }
 
     [Fact]
+    public void BranchQueryAndInactiveDiagnosticsRoundTripUtf8SyntaxColumns()
+    {
+        var converter = new PositionEncodingConverter();
+        var uri = FileUri(Path.Combine(_root, "branch.frag"));
+        converter.ProcessClientMessage(DidOpen(uri, "ю😀x"));
+        var request = PositionRequest(23, "textDocument/requiredDefines", uri, 0, 3);
+        converter.ProcessClientMessage(request);
+        Assert.Equal(6, (int)request.SelectToken("params.position.character")!);
+
+        converter.ProcessClientMessage(Request(24, "textDocument/diagnostic", uri));
+        var diagnostics = new JArray(
+            new JObject { ["tags"] = new JArray(1), ["range"] = Range(6, 7) },
+            new JObject { ["tags"] = new JArray(2), ["range"] = Range(2, 3) });
+        var report = new JObject { ["id"] = 24, ["result"] = new JObject { ["items"] = diagnostics } };
+        converter.ProcessServerMessage(report);
+        Assert.All(diagnostics, item => Assert.True(JToken.DeepEquals(Range(3, 4), item["range"])));
+    }
+
+    [Fact]
     public void PinnedServerRegressionMovesInsertionBeforeBraceInScalarCoordinates()
     {
         var converter = new PositionEncodingConverter();

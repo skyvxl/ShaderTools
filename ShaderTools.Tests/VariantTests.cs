@@ -163,8 +163,10 @@ public sealed class VariantTests : IDisposable
         var variants = VariantCatalog.Load(Path.Combine(workspace, ".shader-variants.json"), workspace);
 
         Assert.Equal(Path.Combine(workspace, "include"), Assert.Single(configuration.Settings["includes"]!.Values<string>()));
-        Assert.Equal(4, variants.Count);
-        Assert.Equal(2, variants.Count(variant => variant.ToProtocol().Value<string>("shadingLanguage") == "Glsl"));
+        Assert.Equal(5, variants.Count);
+        Assert.Equal(3, variants.Count(variant => variant.ToProtocol().Value<string>("shadingLanguage") == "Glsl"));
+        var branch = Assert.Single(variants, v => v.Name == "Debug color");
+        Assert.Equal("1", branch.Defines["DEBUG_COLOR"]);
         Assert.Equal(2, variants.Count(variant => variant.ToProtocol().Value<string>("shadingLanguage") == "Hlsl"));
         Assert.All(variants, variant => Assert.True(File.Exists(variant.FilePath), variant.FilePath));
     }

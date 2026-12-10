@@ -24,7 +24,7 @@ The VSIX includes the official [shader-language-server 2.1.0 Windows x64 release
 
 If the older **GLSL language integration** extension is installed, disable it to avoid competing GLSL editors.
 
-Commands are under **Extensions > Shader Tools**. **Shader Explorer** lists variants and symbols. **Show server output** opens the log; **Restart language server** restarts analysis.
+Commands are under **Extensions > Shader Tools**. Use **Shader Explorer** to browse variants, symbols and includes or inspect a conditional branch. **Show server output** opens the log. **Restart language server** restarts analysis.
 
 Use **Shader Explorer > Includes > Inspect active shader** to see the server’s active include tree, a list of source directives and the project’s configured defines. Double-click an active include to open it. The directive list also shows possible matches found on disk. Conditions and macro expansions can change which files the compiler uses. An include diagnostic can offer **Open shader configuration** through VS Quick Actions when a project configuration already exists.
 
@@ -123,6 +123,19 @@ BasicShaders includes both configuration files. Close and reopen HLSL tabs after
 ```
 
 Select a variant in **Shader Explorer > Variants** and click **Activate**. **Automatic** clears the selection. **Refresh** reloads the list; **Load...** also accepts Shader Validator's variant database format. For an HLSL pixel shader, use the stage name `fragment`.
+
+### Try an inactive branch
+
+1. Place the caret on a dimmed line inside a GLSL or HLSL conditional block.
+2. Choose **Extensions > Shader Tools > Inspect branch at caret**. The **Branch** tab shows the current and suggested macro values. Inspection alone changes nothing.
+3. Choose **Activate saved variant** if a matching variant exists, or **Try temporary variant** to test the values in memory.
+4. Use **Restore previous** to return to the original variant or automatic context. **Save as…** writes a temporary variant to a new JSON file. Open it with **Variants > Load…** in the same workspace.
+
+The extension checks that the line becomes active and rolls back a failed switch. Project and stage settings take precedence over variant macros. The bundled server can suggest values for conditions such as `defined(FOG) && QUALITY >= 2`. It may have no suggestion for `#else`, a macro that must be undefined, or a condition that depends on an include. Custom servers need shader-sense 2.1.x or a compatible later 2.x version.
+
+Try [branches.frag](examples/BasicShaders/shaders/branches.frag) for both a temporary and a saved variant.
+
+For shared headers, first activate a variant for the shader that includes the header. Check the root path in **Branch** before switching. In automatic mode a standalone `.glsl` file can be treated as its own root. Export is disabled for variants that use environment variables to keep resolved values out of JSON files.
 
 ## Limits
 

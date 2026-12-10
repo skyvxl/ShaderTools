@@ -52,9 +52,14 @@ namespace ShaderTools.Core.Protocol
             foreach (JToken path in variant?["includes"] as JArray ?? new JArray()) { paths.Add(path.DeepClone()); }
             foreach (JToken path in settings["includes"] as JArray ?? new JArray()) { paths.Add(path.DeepClone()); }
             var defines = (JObject?)variant?["defines"]?.DeepClone() ?? new JObject();
-            defines.Merge(settings["defines"]);
             string? stage = (string?)variant?["stage"];
-            if (stage != null) { defines.Merge(settings["stageDefine"]?[stage]); }
+            var projectDefines = settings["defines"] as JObject ?? new JObject();
+            var stageDefines = (stage == null ? null : settings["stageDefine"]?[stage] as JObject) ?? new JObject();
+            defines.Merge(projectDefines);
+            defines.Merge(stageDefines);
+            settings["rootUri"] = source;
+            settings["projectDefines"] = projectDefines;
+            settings["stageDefines"] = stageDefines;
             settings["includes"] = paths;
             settings["defines"] = defines;
             settings["stage"] = stage;

@@ -26,6 +26,8 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TextBlock notice = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12) };
         private readonly TextBox search = new TextBox { MinWidth = 120, Margin = new Thickness(4), ToolTip = "Workspace symbol name; press Enter to search" };
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+        private readonly ShaderBranchControl branch;
+        private readonly TabItem branchTab;
         private ShaderVariant selected;
         private ShaderVariant activated => ShaderLanguageClient.Instance?.ActiveVariant;
         private string catalogPath;
@@ -38,6 +40,10 @@ namespace ShaderTools.VisualStudio.ToolWindows
         {
             SetResourceReference(BackgroundProperty, VsBrushes.ToolWindowBackgroundKey);
             SetResourceReference(ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            UseShellStyle(typeof(Button), VsResourceKeys.ThemedDialogButtonStyleKey);
+            UseShellStyle(typeof(TreeView), VsResourceKeys.ThemedDialogTreeViewStyleKey);
+            UseShellStyle(typeof(TreeViewItem), VsResourceKeys.ThemedDialogTreeViewItemStyleKey);
+            UseShellStyle(typeof(TextBox), VsResourceKeys.ThemedDialogTextBoxStyleKey);
             DockPanel root = new DockPanel();
             StackPanel heading = new StackPanel();
             _=heading.Children.Add(new TextBlock { Text = "SHADER TOOLS", FontSize = 11, FontWeight = FontWeights.Bold, Margin = new Thickness(12, 12, 12, 0), Opacity = 0.7 });
@@ -47,9 +53,27 @@ namespace ShaderTools.VisualStudio.ToolWindows
             DockPanel.SetDock(notice, Dock.Bottom);
             _=root.Children.Add(notice);
             TabControl tabs = new TabControl();
+            tabs.SetResourceReference(BackgroundProperty, VsBrushes.ToolWindowBackgroundKey);
+            tabs.SetResourceReference(ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            active.SetResourceReference(TextBlock.ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            detail.SetResourceReference(TextBlock.ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            UseShellStyle(typeof(TabItem), VsResourceKeys.ThemedDialogTabItemNavigationStyleKey);
             _=tabs.Items.Add(new TabItem { Header = "Variants", Content = BuildVariantPage() });
+            branch = new ShaderBranchControl(() => catalogPath);
+            branchTab = new TabItem { Header = "Branch", Content = branch };
+            _=tabs.Items.Add(branchTab);
             _=tabs.Items.Add(new TabItem { Header = "Symbols", Content = BuildSymbolPage() });
-            _=tabs.Items.Add(new TabItem { Header = "Includes", Content = new ShaderPreprocessorControl() });
+            _=tabs.Items.Add(new TabItem { Header = "Includes", Content = new ShaderPreprocessorControl(InspectBranch) });
+            foreach (TabItem tab in tabs.Items)
+            {
+                string title = (string)tab.Header;
+                var label = new TextBlock { Text = title };
+                label.SetResourceReference(TextBlock.ForegroundProperty, VsBrushes.ToolWindowTextKey);
+                tab.Header = label;
+                System.Windows.Automation.AutomationProperties.SetName(tab, title);
+                tab.Width = 92;
+                tab.MinWidth = 0;
+            }
             _=root.Children.Add(tabs);
             Content = root;
             Loaded += OnLoaded;
@@ -67,13 +91,27 @@ namespace ShaderTools.VisualStudio.ToolWindows
             symbols.KeyDown += (_, e) => { if (e.Key == Key.Enter) { Run(NavigateSymbolAsync); e.Handled = true; } };
         }
 
+        internal void InspectBranch()
+        {
+            branchTab.IsSelected = true;
+            branch.Inspect();
+        }
+
+        private void UseShellStyle(Type control, object resource)
+        {
+            if (TryFindResource(resource) is Style style && style.TargetType.IsAssignableFrom(control))
+            {
+                Resources[control] = style;
+            }
+        }
+
         private UIElement BuildVariantPage()
         {
             DockPanel panel = new DockPanel();
             WrapPanel tools = new WrapPanel { Margin = new Thickness(8, 8, 8, 0) };
             _=tools.Children.Add(Button("Activate", "Use the selected entry point, stage and macros", ActivateSelectedAsync));
             _=tools.Children.Add(Button("Automatic", "Clear the pinned variant context", ClearVariantAsync));
-            _=tools.Children.Add(Button("Refresh", "Reload the variant database", ReloadVariantsAsync));
+            _=tools.Children.Add(Button("Refresh", "Reload the variant database", () => ReloadVariantsAsync(true)));
             _=tools.Children.Add(Button("Edit…", "Create or edit project variants", () => ShaderCommands.EditProjectFileAsync(true)));
             _=tools.Children.Add(Button("Load…", "Load a Shader Tools or shader-validator variant database", LoadCatalogAsync));
             DockPanel.SetDock(tools, Dock.Top); _=panel.Children.Add(tools);
@@ -116,7 +154,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         {
             if (!attached) { ShaderLanguageClient.ReadyChanged += OnStateChanged; attached = true; }
             UpdateStatus();
-            Run(ReloadVariantsAsync);
+            Run(() => ReloadVariantsAsync(false));
         }
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
@@ -130,25 +168,28 @@ namespace ShaderTools.VisualStudio.ToolWindows
                 !string.Equals(catalogRoot, ShaderLanguageClient.Instance.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
             {
                 catalogPath = null;
-                Run(ReloadVariantsAsync);
+                Run(() => ReloadVariantsAsync(false));
             }
         }
         private void UpdateStatus()
         {
             status.Text = ShaderLanguageClient.Instance?.Status ?? "Open a GLSL or HLSL shader to start. F12 jumps to definitions; Ctrl+Space opens completions.";
             ShaderVariant variant = activated;
-            active.Text = variant == null ? "Automatic shader context" : "Active: " + variant.Name + " · " + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
+            branch.UpdateSelection();
+            active.Text = variant == null ? "Automatic shader context" :
+                (ShaderLanguageClient.Instance.Selection.IsTemporary ? "Temporary: " : "Active: ") +
+                variant.Name + " · " + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
         }
 
-        private async Task ReloadVariantsAsync()
+        private async Task ReloadVariantsAsync(bool updateActive)
         {
+            var selection = ShaderLanguageClient.Instance?.Selection;
             long version = Interlocked.Increment(ref refreshVersion);
             string root = await WorkspaceContext.GetRootAsync();
             if (string.IsNullOrEmpty(root)) { notice.Text = "Open a solution, folder or shader to load its variants."; return; }
             string activeFile = await WorkspaceContext.GetActiveFileAsync();
             string path = catalogPath ?? VariantCatalog.FindProjectCatalog(root, ShaderContentTypes.ForPath(activeFile ?? "") == null ? null : activeFile);
-            string project = string.Equals(Path.GetFileName(path), VariantCatalog.FileName, StringComparison.OrdinalIgnoreCase)
-                ? Path.GetDirectoryName(path) : root;
+            string project = BranchInspection.CatalogDirectory(path, root);
             System.Collections.Generic.IReadOnlyList<ShaderVariant> entries = await Task.Run(() => VariantCatalog.Load(path, project), lifetime.Token);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(lifetime.Token);
             if (version != refreshVersion)
@@ -173,7 +214,8 @@ namespace ShaderTools.VisualStudio.ToolWindows
                 notice.Text = "No variants yet. Use Edit… to define an entry point, stage, includes and macros. Ordinary shaders work with automatic context.";
             }
 
-            if (activated != null)
+            if (updateActive && selection?.Active != null && selection.Previous == null &&
+                selection == ShaderLanguageClient.Instance?.Selection)
             {
                 ShaderVariant updated = entries.FirstOrDefault(v => v.FilePath.Equals(activated.FilePath, StringComparison.OrdinalIgnoreCase) && v.Name == activated.Name);
                 if (updated != null)
@@ -196,7 +238,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             }
 
             catalogPath = dialog.FileName;
-            await ReloadVariantsAsync();
+            await ReloadVariantsAsync(true);
         }
 
         private Task ActivateSelectedAsync()

@@ -157,7 +157,8 @@ public static class VariantCatalog
             string shaderFile = ConfigurationJson.RequireString(entry, "file", filePath, path);
             string entryPoint = ConfigurationJson.RequireString(entry, "entryPoint", filePath, path);
             string absoluteShaderFile = ResolveShaderPath(shaderFile, workspaceRoot, filePath, path + ".file");
-            result.Add(CreateVariant(entry, name, absoluteShaderFile, entryPoint, filePath, path, path + ".file", workspaceRoot));
+            result.Add(CreateVariant(entry, name, absoluteShaderFile, entryPoint, filePath, path, path + ".file", workspaceRoot,
+                canExport: !shaderFile.Contains("${env:")));
         }
     }
 
@@ -186,7 +187,8 @@ public static class VariantCatalog
 
                 ConfigurationJson.RejectUnknownProperties(entry, DatabaseVariantProperties, filePath, variantPath);
                 string name = ConfigurationJson.RequireString(entry, "name", filePath, variantPath);
-                result.Add(CreateVariant(entry, name, absoluteShaderFile, name, filePath, variantPath, filePathInJson + ".uri", workspaceRoot));
+                result.Add(CreateVariant(entry, name, absoluteShaderFile, name, filePath, variantPath, filePathInJson + ".uri", workspaceRoot,
+                    canExport: !uri.Contains("${env:")));
             }
         }
     }
@@ -199,7 +201,8 @@ public static class VariantCatalog
         string catalogPath,
         string propertyPath,
         string shaderPropertyPath,
-        string workspaceRoot)
+        string workspaceRoot,
+        bool canExport)
     {
         string? stage = NormalizeStage(entry["stage"], catalogPath, propertyPath + ".stage");
         JObject definesJson = ConfigurationJson.OptionalStringMap(entry, "defines", catalogPath, propertyPath);
@@ -208,16 +211,20 @@ public static class VariantCatalog
         Dictionary<string, string> defines = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (JProperty property in definesJson.Properties())
         {
+            string value = property.Value.Value<string>()!;
+            canExport &= !value.Contains("${env:");
             defines.Add(
                 property.Name,
-                ConfigurationJson.ResolveText(property.Value.Value<string>()!, workspaceRoot, catalogPath, propertyPath + ".defines." + property.Name));
+                ConfigurationJson.ResolveText(value, workspaceRoot, catalogPath, propertyPath + ".defines." + property.Name));
         }
 
         List<string> includes = new List<string>(includesJson.Count);
         for (int index = 0; index < includesJson.Count; index++)
         {
+            string path = includesJson[index].Value<string>()!;
+            canExport &= !path.Contains("${env:");
             includes.Add(ConfigurationJson.ResolvePath(
-                includesJson[index].Value<string>()!,
+                path,
                 workspaceRoot,
                 workspaceRoot,
                 catalogPath,
@@ -231,7 +238,9 @@ public static class VariantCatalog
             stage,
             new ReadOnlyDictionary<string, string>(defines),
             new ReadOnlyCollection<string>(includes),
-            GetShadingLanguage(shaderFile, catalogPath, shaderPropertyPath));
+            LanguageForPath(shaderFile) ?? throw ConfigurationJson.Invalid(catalogPath, shaderPropertyPath,
+                $"extension '{Path.GetExtension(shaderFile)}' is not supported"),
+            canExport);
     }
 
     private static string? NormalizeStage(JToken? token, string filePath, string propertyPath)
@@ -281,7 +290,7 @@ public static class VariantCatalog
         return ConfigurationJson.ResolvePath(expanded, workspaceRoot, workspaceRoot, catalogPath, propertyPath);
     }
 
-    private static string GetShadingLanguage(string shaderFile, string catalogPath, string propertyPath)
+    internal static string? LanguageForPath(string shaderFile)
     {
         string extension = Path.GetExtension(shaderFile);
         if (GlslExtensions.Contains(extension))
@@ -299,7 +308,7 @@ public static class VariantCatalog
             return "Wgsl";
         }
 
-        throw ConfigurationJson.Invalid(catalogPath, propertyPath, $"extension '{extension}' is not supported");
+        return null;
     }
 
     private static void RejectDuplicates(IEnumerable<ShaderVariant> variants, string catalogPath)

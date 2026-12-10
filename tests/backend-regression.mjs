@@ -114,6 +114,72 @@ try {
       assert.deepEqual(response.result?.includes, [temporary, variantInclude]);
     } finally { notify('textDocument/didChangeShaderVariant', { shaderVariant: null }); }
   });
+  if (major !== 2 || minor < 1) {
+    await test('unsupported requiredDefines requests fail promptly and leave the server usable', async () => {
+      const response = await request('textDocument/requiredDefines', hover, next++, 1500);
+      assert.equal(response.error?.code, -32601, JSON.stringify(response));
+      assert.match(response.error.message, /2\.1/);
+      assert.ok((await request('textDocument/documentSymbol', { textDocument: { uri } })).result.length);
+    });
+  } else {
+    for (const shared of [false, true]) {
+      await test('requiredDefines activates and restores a Unicode branch in ' + (shared ? 'a shared include' : 'the root shader'), async () => {
+        const directory = path.join(temporary, shared ? 'branch-include' : 'branch-root');
+        mkdirSync(directory);
+        const rootFile = path.join(directory, 'main.frag'), headerFile = path.join(temporary, 'branch.glsl');
+        const rootUri = pathToFileURL(rootFile).href;
+        const textDocument = { uri: shared ? pathToFileURL(headerFile).href : rootUri };
+        const feature = '/* Кириллица 🌤 */ float feature = 1.0;';
+        const branch = ['#if defined(FOG) && QUALITY >= 2', feature, '#else', 'float feature = 0.0;', '#endif', '']
+          .join(shared ? '\r\n' : '\n');
+        const text = '#version 450\n#extension GL_GOOGLE_include_directive : require\n' +
+          (shared ? '#include "branch.glsl"\n' : branch) + 'void main() {}\n';
+        writeFileSync(rootFile, text);
+        if (shared) writeFileSync(headerFile, branch);
+        projectSettings(path.join(directory, '.shadertools.json'), {
+          ...config, includes: [temporary], stageDefine: { fragment: { STAGE_ONLY: '1' } }
+        });
+        const saved = { url: rootUri, shadingLanguage: 'Glsl', entryPoint: 'main', stage: 'fragment', defines: { SAVED: '1' }, includes: [] };
+        const select = shaderVariant => notify('textDocument/didChangeShaderVariant', { shaderVariant });
+        const target = shared ? 1 : 3, fallback = target + 2;
+        const required = (line, character) => request('textDocument/requiredDefines', { textDocument, position: { line, character } });
+        const checkInactive = async (line, activeLine) => {
+          const response = await request('textDocument/diagnostic', { textDocument });
+          assert.equal(response.result?.kind, 'full', JSON.stringify(response));
+          const ranges = response.result.items.filter(item => item.tags?.includes(1)).map(item => item.range);
+          const covering = n => ranges.find(range => range.start.line <= n && range.end.line >= n);
+          assert.ok(covering(line), JSON.stringify(ranges));
+          assert.equal(covering(activeLine), undefined);
+          if (line === target) assert.deepEqual(covering(line).end, { line, character: feature.length });
+        };
+        notify('textDocument/didOpen', { textDocument: { uri: rootUri, languageId: 'glsl', version: 1, text } });
+        if (shared) notify('textDocument/didOpen', { textDocument: { ...textDocument, languageId: 'glsl', version: 1, text: branch } });
+        try {
+          select(saved);
+          await checkInactive(target, fallback);
+          const context = (await request('shaderTools/compilationContext', { textDocument })).result;
+          assert.equal(fileURLToPath(context.rootUri), rootFile);
+          assert.equal(context.projectDefines.BASE_CONFIG, '1');
+          assert.equal(context.stageDefines.STAGE_ONLY, '1');
+          assert.equal(context.defines.SAVED, '1');
+          const response = await required(target, feature.indexOf('feature'));
+          assert.ok(Array.isArray(response.result), JSON.stringify(response));
+          const defines = Object.fromEntries(response.result.map(({ name, value }) => [name, value]));
+          assert.deepEqual(defines, { FOG: '1', QUALITY: '2' });
+          select({ ...saved, defines: { ...saved.defines, ...defines } });
+          await checkInactive(fallback, target);
+          // The server cannot express an undefine. Empty requirements can still mean an inactive line.
+          assert.deepEqual((await required(fallback, 5)).result, []);
+          select(saved);
+          await checkInactive(target, fallback);
+        } finally {
+          select(null);
+          if (shared) notify('textDocument/didClose', { textDocument });
+          notify('textDocument/didClose', { textDocument: { uri: rootUri } });
+        }
+      });
+    }
+  }
   await test('sibling document configurations isolate includes, validation, reload, and close/reopen', async () => {
     const roots = ['project-a', 'project-b'].map(name => {
       const directory = path.join(temporary, name), include = path.join(directory, 'includes');
