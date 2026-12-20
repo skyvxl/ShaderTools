@@ -465,11 +465,16 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     {
         try
         {
+            long generation = (string?)request["method"] == "textDocument/definition" ? documents.DocumentGeneration : -1;
             JObject reply = await operation.ConfigureAwait(false);
             reply["id"] = request["id"]!.DeepClone();
             if (owner != null && (!IsCurrent(owner) || (document != null && owners.TryGetValue(document, out var current) && current != owner)))
             {
                 reply = RequestLifetime.Error(request["id"]!, -32801, "Shader project changed during analysis.");
+            }
+            else if (generation >= 0)
+            {
+                LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, generation);
             }
             Publish(reply);
         }

@@ -28,6 +28,11 @@ namespace ShaderTools.Core.Protocol
             lock (gate) { return documentVersions.TryGetValue(NormalizeUri(uri) ?? uri, out int version) ? version : (int?)null; }
         }
 
+        internal string? GetOpenText(string uri)
+        {
+            lock (gate) { return openDocuments.TryGetValue(NormalizeUri(uri) ?? uri, out string text) ? text : null; }
+        }
+
         public IReadOnlyList<ShaderDocumentSnapshot> CaptureOpenDocuments()
         {
             lock (gate)
@@ -565,9 +570,17 @@ namespace ShaderTools.Core.Protocol
                 return;
             }
 
-            string? uri = (string?)location["uri"];
-            string? text = GetText(uri, context);
-            _=TryConvertRange(location["range"] as JObject, text, toServer: false, utf8Bytes: utf8Bytes);
+            if (location["range"] is not JObject range) { return; }
+            // File-level include targets start at column zero in every encoding.
+            // Avoid reading the target from disk when neither endpoint needs conversion.
+            if (range["start"] is JObject start && range["end"] is JObject end &&
+                TryReadNonNegativeInt(start["character"], out int first) && first == 0 &&
+                TryReadNonNegativeInt(end["character"], out int last) && last == 0)
+            {
+                return;
+            }
+            string? text = GetText((string?)location["uri"], context);
+            _=TryConvertRange(range, text, toServer: false, utf8Bytes: utf8Bytes);
         }
 
         private static void ConvertTextEdits(JArray? edits, string? text)
@@ -816,7 +829,7 @@ namespace ShaderTools.Core.Protocol
             result["data"] = converted;
         }
 
-        private static bool TryUtf8LengthToUtf16(string text, int line, int utf16Start, int utf8Length, out int utf16Length)
+        internal static bool TryUtf8LengthToUtf16(string text, int line, int utf16Start, int utf8Length, out int utf16Length)
         {
             utf16Length = 0;
             if (!TryGetLine(text, line, out int lineStart, out int lineLength) || utf16Start > lineLength)
@@ -1021,7 +1034,7 @@ namespace ShaderTools.Core.Protocol
             return true;
         }
 
-        private static bool TryGetLine(string text, int requestedLine, out int start, out int length)
+        internal static bool TryGetLine(string text, int requestedLine, out int start, out int length)
         {
             start = 0;
             length = 0;

@@ -6,6 +6,98 @@ namespace ShaderTools.Tests;
 
 public sealed class NavigationTests
 {
+    [Theory]
+    [InlineData(true, "[]")]
+    [InlineData(false, "null")]
+    public void InactiveIncludeOpensSiblingFromCurrentBuffer(bool onDisk, string emptyResult)
+    {
+        string name = $"Цвет 🌊 {Guid.NewGuid():N}.glsl";
+        string target = Path.Combine(Path.GetTempPath(), name);
+        var documents = new PositionEncodingConverter();
+        string line = $"/* 💡 */ #include \"{name}\" // comment";
+        string source = Path.Combine(Path.GetTempPath(), "rover.frag");
+        string uri = Open(documents, source, "#ifdef NORMAL_MAP\r\n" + line + "\r\n#endif");
+        var request = DefinitionRequest(uri, 1, line.IndexOf("glsl", StringComparison.Ordinal));
+        documents.ProcessClientMessage(request);
+        JObject reply = new() { ["result"] = JToken.Parse(emptyResult) };
+
+        if (onDisk) { File.WriteAllText(target, ""); }
+        else { Open(documents, target, "// unsaved"); }
+        try { LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, documents.DocumentGeneration); }
+        finally { if (onDisk) { File.Delete(target); } }
+        var link = Assert.Single(DefinitionLocation.Read(reply["result"]));
+        Assert.Equal(target, link.FilePath);
+        Assert.Equal((0, 0), (link.Line, link.Character));
+    }
+
+    [Theory]
+    [InlineData("/*\n#include \"normal.glsl\"\n*/", 1, 13)]
+    [InlineData("// #include \"normal.glsl\"", 0, 14)]
+    [InlineData("#include \"normal.glsl\" // normal.glsl", 0, 26)]
+    [InlineData("#include \"normal.glsl\"", 0, 5)]
+    [InlineData("#include <normal.glsl>", 0, 12)]
+    [InlineData("#include \"..\\normal.glsl\"", 0, 15)]
+    [InlineData("#include \"sub/../normal.glsl\"", 0, 19)]
+    [InlineData("#include \"C:normal.glsl\"", 0, 14)]
+    [InlineData("#include \"missing.glsl\"", 0, 14)]
+    public void UnrelatedTextAndNonSiblingIncludesHaveNoFallback(string text, int line, int column)
+    {
+        var documents = new PositionEncodingConverter();
+        Open(documents, @"C:\shaders\normal.glsl", "");
+        Open(documents, @"C:\normal.glsl", "");
+        string uri = Open(documents, @"C:\shaders\rover.frag", text);
+        var request = DefinitionRequest(uri, line, column);
+        documents.ProcessClientMessage(request);
+        JObject reply = new() { ["result"] = new JArray() };
+        LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, documents.DocumentGeneration);
+        Assert.Empty(reply["result"]!);
+    }
+
+    [Fact]
+    public void DefinitionFallbackPreservesCompilerTargetsErrorsAndStaleResults()
+    {
+        var documents = new PositionEncodingConverter();
+        Open(documents, @"C:\shaders\normal.glsl", "");
+        string uri = Open(documents, @"C:\shaders\rover.frag", "#include \"normal.glsl\"");
+        var request = DefinitionRequest(uri, 0, 12);
+        documents.ProcessClientMessage(request);
+        long generation = documents.DocumentGeneration;
+        var active = JObject.Parse("""{"result":[{"uri":"file:///D:/variant/normal.glsl","range":{"start":{"line":2,"character":0}}}]}""");
+        var error = JObject.Parse("""{"result":null,"error":{"code":-32800}}""");
+        foreach (var reply in new[] { active, error })
+        {
+            var original = reply.DeepClone();
+            LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, generation);
+            Assert.True(JToken.DeepEquals(original, reply));
+        }
+
+        documents.ProcessClientMessage(new JObject { ["method"] = "workspace/didChangeConfiguration" });
+        JObject stale = new() { ["result"] = new JArray() };
+        LocalShaderFeatures.TryIncludeDefinition(request, stale, documents, generation);
+        Assert.Empty(stale["result"]!);
+    }
+
+    private static string Open(PositionEncodingConverter documents, string file, string text)
+    {
+        string uri = new Uri(file).AbsoluteUri;
+        documents.ProcessClientMessage(new JObject
+        {
+            ["method"] = "textDocument/didOpen",
+            ["params"] = new JObject { ["textDocument"] = new JObject { ["uri"] = uri, ["version"] = 1, ["text"] = text } }
+        });
+        return uri;
+    }
+
+    private static JObject DefinitionRequest(string uri, int line, int character) => new()
+    {
+        ["method"] = "textDocument/definition",
+        ["params"] = new JObject
+        {
+            ["textDocument"] = new JObject { ["uri"] = uri },
+            ["position"] = new JObject { ["line"] = line, ["character"] = character }
+        }
+    };
+
     [Fact]
     public void VisualStudioEncodedDriveOpensTheNativeWindowsPath()
     {

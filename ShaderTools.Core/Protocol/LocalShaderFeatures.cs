@@ -16,6 +16,62 @@ public sealed class LocalShaderFeatures
     private readonly ProtocolAdapter adapter;
     public LocalShaderFeatures(PositionEncodingConverter documents, ProtocolAdapter adapter) { this.documents = documents; this.adapter = adapter; }
 
+    // Inactive branches have no compiler target. Only try a literal sibling in the current buffer.
+    public static void TryIncludeDefinition(JObject request, JObject reply, PositionEncodingConverter documents, long generation)
+    {
+        if (reply["error"] != null || reply["result"] is not (JArray { Count: 0 } or { Type: JTokenType.Null }) ||
+            generation != documents.DocumentGeneration ||
+            !Uri.TryCreate((string?)request.SelectToken("params.textDocument.uri"), UriKind.Absolute, out Uri file) ||
+            !file.IsFile || file.IsUnc || file.Host.Length != 0 ||
+            request.SelectToken("params.position") is not JObject position ||
+            (int?)position["line"] is not int line || line < 0 ||
+            (int?)position["character"] is not int column || column < 0)
+        {
+            return;
+        }
+
+        string? text = documents.GetOpenText(file.AbsoluteUri);
+        if (text == null || text.Length > 2 * 1024 * 1024 ||
+            !PositionEncodingConverter.TryGetLine(text, line, out int start, out int length) ||
+            text.IndexOf("include", start, length, StringComparison.Ordinal) < 0 ||
+            !PositionEncodingConverter.TryUtf8LengthToUtf16(text, line, 0, column, out int caret))
+        {
+            return;
+        }
+
+        // Lex through the requested line so a directive inside a block comment is ignored.
+        ShaderDirective? directive = ShaderDirectives.Read(text.Substring(0, start + length))
+            .FirstOrDefault(d => d.Line == line && d.End.Line == line);
+        if (directive?.IncludePath is not string name || directive.Argument[0] != '"' ||
+            name.Length > 255 || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            name.IndexOfAny(new[] { '/', '\\', ':' }) >= 0)
+        {
+            return;
+        }
+        string source = text.Substring(start, length);
+        int quote = source.IndexOf(directive.Argument, StringComparison.Ordinal);
+        if (quote < 0 || quote != source.LastIndexOf(directive.Argument, StringComparison.Ordinal) ||
+            caret <= quote || caret > quote + name.Length)
+        {
+            return;
+        }
+
+        if (Path.GetDirectoryName(file.LocalPath) is not string directory) { return; }
+        string target = Path.Combine(directory, name);
+        if (!Uri.TryCreate(target, UriKind.Absolute, out Uri destination) || !destination.IsFile ||
+            !string.Equals(target, destination.LocalPath, StringComparison.OrdinalIgnoreCase)) { return; }
+        string uri = destination.AbsoluteUri;
+        if ((documents.GetDocumentVersion(uri) != null || File.Exists(target)) && generation == documents.DocumentGeneration)
+        {
+            var origin = new JObject { ["line"] = 0, ["character"] = 0 };
+            reply["result"] = new JArray(new JObject
+            {
+                ["uri"] = uri,
+                ["range"] = new JObject { ["start"] = origin, ["end"] = origin.DeepClone() }
+            });
+        }
+    }
+
     public bool Handles(JObject message)
     {
         return (string?)message["method"] == "shaderTools/preprocessor" ||
