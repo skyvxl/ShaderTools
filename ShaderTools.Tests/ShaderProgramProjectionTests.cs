@@ -82,6 +82,77 @@ public sealed class ShaderProgramProjectionTests
     }
 
     [Fact]
+    public void PreferenceOnlyResolvesOverlapsCoveredByThatPart()
+    {
+        // The three copies of source line 2 are at program lines 2, 4 and 6.
+        var recipe = ShaderProgramSources.Parse(new JArray(
+            new JObject { ["file"] = Entry, ["toLine"] = 3 },
+            new JObject { ["file"] = Entry, ["fromLine"] = 2, ["toLine"] = 4 },
+            new JObject { ["file"] = Entry, ["fromLine"] = 3, ["preferred"] = true }), Root, Entry);
+        ShaderProgramProjection For(ShaderProgramSources parts) => new(parts.Compose(_ => "0\n1\n2\n3\n4"), ProgramUri);
+        var projection = For(recipe);
+        var request = Request("definition", 2);
+        Assert.True(JToken.DeepEquals(Point(6), projection.ProjectRequest(request)?.SelectToken("params.position")));
+        Assert.True(JToken.DeepEquals(Point(4), For(recipe.WithPreferredPart(Entry, 1)).ProjectRequest(request)?.SelectToken("params.position")));
+        Assert.Null(For(recipe.WithPreferredPart(Entry, null)).ProjectRequest(request));
+        Assert.Null(projection.ProjectRequest(Request("hover", 1)));
+        Assert.True(JToken.DeepEquals(Point(0), projection.ProjectRequest(Request("hover", 0))?.SelectToken("params.position")));
+        Assert.True(JToken.DeepEquals(Point(8), projection.ProjectRequest(Request("hover", 4))?.SelectToken("params.position")));
+    }
+
+    [Fact]
+    public void HintsFollowTheSelectedCopyButEditsStillRequireUniqueLines()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry, Entry, Entry), Root, Entry)
+            .WithPreferredPart(Entry, 1).Compose(_ => "compute(1.0);");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        var request = HintRequest(0, 1);
+        Assert.NotNull(projection.ProjectRequest(request));
+        var edit = new JObject { ["range"] = Range(1), ["newText"] = "value" };
+        var chosen = Hint(1, 8);
+        chosen["label"] = "selected:";
+        chosen["textEdits"] = new JArray(edit);
+        var reply = new JObject { ["result"] = new JArray(Hint(0, 8), chosen, Hint(2, 8)) };
+        var hint = Assert.Single(Assert.IsType<JArray>(projection.RestoreReply(request, reply)["result"]));
+        Assert.Equal("selected:", (string?)hint["label"]);
+        Assert.Equal(0, (int?)hint.SelectToken("position.line"));
+        Assert.Null(hint["textEdits"]);
+
+        var completion = Request("completion", 0);
+        Assert.True(JToken.DeepEquals(Point(1), projection.ProjectRequest(completion)?.SelectToken("params.position")));
+        var items = new JArray(
+            new JObject { ["label"] = "ordinary" },
+            new JObject { ["label"] = "replace", ["textEdit"] = edit },
+            new JObject { ["label"] = "insert", ["additionalTextEdits"] = new JArray(edit) });
+        var result = projection.RestoreReply(completion, new JObject { ["result"] = items });
+        Assert.Equal("ordinary", (string?)Assert.Single(Assert.IsType<JArray>(result["result"]))["label"]);
+    }
+
+    [Theory]
+    [InlineData("references")]
+    [InlineData("documentHighlight")]
+    public void MergesRepeatedLocationsAfterMappingToTheSourceFile(string method)
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry, Entry), Root, Entry)
+            .WithPreferredPart(Entry, 0).Compose(_ => "float value = value;");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        JObject Location(int line, int column)
+        {
+            var range = Range(line);
+            range["start"]!["character"] = column;
+            range["end"]!["character"] = column + 5;
+            var item = new JObject { ["range"] = range };
+            if (method == "references") { item["uri"] = ProgramUri; }
+            return item;
+        }
+        var reply = new JObject { ["result"] = new JArray(Location(0, 6), Location(1, 6), Location(1, 14)) };
+        var items = Assert.IsType<JArray>(projection.RestoreReply(Request(method, 0), reply)["result"]);
+        Assert.Equal(new[] { 6, 14 }, items.Select(item => (int)item.SelectToken("range.start.character")!).Order());
+        Assert.All(items, item => Assert.Equal(0, (int?)item.SelectToken("range.start.line")));
+        if (method == "references") { Assert.All(items, item => Assert.Equal(SourceUri, (string?)item["uri"])); }
+    }
+
+    [Fact]
     public void ExcludesRepeatedHintsAndDropsUnsafeEditsAndCommands()
     {
         var program = ShaderProgramSources.Parse(new JArray(Entry, new JObject { ["file"] = Entry, ["toLine"] = 1 }),

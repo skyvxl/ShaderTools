@@ -1,15 +1,34 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Preprocessing;
+using ShaderTools.Core.Protocol;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace ShaderTools.Core.Configuration;
+
+/// <summary>One catalog part whose source lines also occur elsewhere in the program.</summary>
+public sealed class ShaderSourceOccurrence
+{
+    internal ShaderSourceOccurrence(string path, int index, int from, int? to, bool preferred)
+    {
+        FilePath = path;
+        Index = index;
+        FromLine = from;
+        ToLine = to;
+        Preferred = preferred;
+    }
+
+    public string FilePath { get; }
+    public int Index { get; }
+    public int FromLine { get; }
+    public int? ToLine { get; }
+    public bool Preferred { get; }
+}
 
 public sealed class ShaderProgramSources
 {
@@ -21,12 +40,52 @@ public sealed class ShaderProgramSources
     {
         this.parts = parts;
         Files = Array.AsReadOnly(files);
+        var repeated = new List<ShaderSourceOccurrence>();
+        var preferences = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            if (part.FilePath == null) { continue; }
+            if (part.Preferred && !preferences.Add(part.FilePath))
+            {
+                throw new ArgumentException($"Only one occurrence of '{part.FilePath}' can be preferred.");
+            }
+            if (parts.Any(other => other != part &&
+                string.Equals(other.FilePath, part.FilePath, StringComparison.OrdinalIgnoreCase) &&
+                part.FromLine <= (other.ToLine ?? int.MaxValue) && other.FromLine <= (part.ToLine ?? int.MaxValue)))
+            {
+                repeated.Add(new ShaderSourceOccurrence(part.FilePath, i, part.FromLine, part.ToLine, part.Preferred));
+            }
+            else if (part.Preferred)
+            {
+                throw new ArgumentException($"Only overlapping slices of '{part.FilePath}' can be preferred.");
+            }
+        }
+        RepeatedParts = repeated.AsReadOnly();
     }
 
     /// <summary>Distinct absolute paths in their first occurrence order.</summary>
     public IReadOnlyList<string> Files { get; }
 
     public int Count => parts.Length;
+
+    public IReadOnlyList<ShaderSourceOccurrence> RepeatedParts { get; }
+
+    public ShaderProgramSources WithPreferredPart(string filePath, int? index)
+    {
+        var copies = RepeatedParts.Where(p => string.Equals(p.FilePath, filePath, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (copies.Length == 0 || (index.HasValue && !copies.Any(p => p.Index == index)))
+        {
+            throw new ArgumentException("Choose a repeated source part of the selected file.", nameof(index));
+        }
+        if (copies.FirstOrDefault(p => p.Preferred)?.Index == index) { return this; }
+        var updated = (SourcePart[])parts.Clone();
+        foreach (var copy in copies)
+        {
+            updated[copy.Index] = new SourcePart(copy.FilePath, null, copy.FromLine, copy.ToLine, copy.Index == index);
+        }
+        return new ShaderProgramSources(updated, Files.ToArray());
+    }
 
     public static ShaderProgramSources Parse(JArray sources, string baseDirectory, string entryFile)
     {
@@ -55,12 +114,16 @@ public sealed class ShaderProgramSources
                 part = new SourcePart(null, text, 1, null);
             }
             else if (item is JObject slice && slice["file"]?.Type == JTokenType.String &&
-                slice.Properties().All(property => property.Name is "file" or "fromLine" or "toLine"))
+                slice.Properties().All(property => property.Name is "file" or "fromLine" or "toLine" or "preferred"))
             {
+                if (slice["preferred"] is { Type: not JTokenType.Boolean })
+                {
+                    throw new ArgumentException("The preferred flag must be a boolean.", nameof(sources));
+                }
                 int fromLine = ReadLineNumber(slice["fromLine"]) ?? 1;
                 int? toLine = ReadLineNumber(slice["toLine"]);
                 if (toLine < fromLine) { throw new ArgumentException("The end of a shader source slice precedes its start.", nameof(sources)); }
-                part = new SourcePart(ResolvePath(slice.Value<string>("file"), directory), null, fromLine, toLine);
+                part = new SourcePart(ResolvePath(slice.Value<string>("file"), directory), null, fromLine, toLine, (bool?)slice["preferred"] == true);
             }
             else
             {
@@ -85,7 +148,7 @@ public sealed class ShaderProgramSources
             {
                 result.Add(new JObject { ["text"] = part.Text });
             }
-            else if (part.FromLine == 1 && part.ToLine == null)
+            else if (part.FromLine == 1 && part.ToLine == null && !part.Preferred)
             {
                 result.Add(part.FilePath);
             }
@@ -93,6 +156,7 @@ public sealed class ShaderProgramSources
             {
                 JObject slice = new JObject { ["file"] = part.FilePath, ["fromLine"] = part.FromLine };
                 if (part.ToLine is int toLine) { slice["toLine"] = toLine; }
+                if (part.Preferred) { slice["preferred"] = true; }
                 result.Add(slice);
             }
         }
@@ -100,15 +164,15 @@ public sealed class ShaderProgramSources
     }
 
     /// <summary>Joins whole lines in recipe order using one captured snapshot per source file.</summary>
-    public ShaderProgramText Compose(Func<string, string> readSource)
+    public ShaderProgramText Compose(Func<string, string> readSource, IReadOnlyDictionary<string, ShaderDocumentSnapshot>? buffers = null)
     {
         if (readSource == null) { throw new ArgumentNullException(nameof(readSource)); }
 
         var files = new Dictionary<string, (string Text, List<int> Lines)>(StringComparer.OrdinalIgnoreCase);
-        List<(int Line, int Count, string FilePath, int SourceLine)> origins = [];
+        List<(int Line, int Count, string FilePath, int SourceLine, bool Preferred)> origins = [];
         StringBuilder assembled = new StringBuilder();
         int totalInput = 0, outputSize = 0, line = 0;
-        bool previousEndsInLineBreak = false;
+        bool previousEndsInLineBreak = false, hasPart = false;
         for (int index = 0; index < parts.Length; index++)
         {
             SourcePart part = parts[index];
@@ -125,22 +189,30 @@ public sealed class ShaderProgramSources
             }
             else
             {
-                text = readSource(part.FilePath) ?? throw new ArgumentException($"No text was supplied for '{part.FilePath}'.", nameof(readSource));
+                text = buffers != null && buffers.TryGetValue(part.FilePath, out var buffer)
+                    ? buffer.Text
+                    : readSource(part.FilePath) ?? throw new ArgumentException($"No text was supplied for '{part.FilePath}'.", nameof(readSource));
                 AddCharacters(ref totalInput, text.Length);
                 lines = GetLineStarts(text);
                 files.Add(part.FilePath, (text, lines));
             }
 
-            int lastLine = part.ToLine ?? lines.Count;
-            if (lastLine > lines.Count || part.FromLine > lastLine)
+            int firstLine = part.FromLine - 1, lastLine = part.ToLine ?? lines.Count;
+            if ((firstLine != 0 || part.ToLine != null) && part.FilePath != null &&
+                buffers != null && buffers.TryGetValue(part.FilePath, out var snapshot))
+            {
+                (firstLine, lastLine) = snapshot.MapSlice(firstLine, part.ToLine, lines.Count);
+                if (firstLine == lastLine) { continue; }
+            }
+            if (lastLine > lines.Count || firstLine >= lastLine)
             {
                 throw new ArgumentException($"The source slice for '{part.FilePath}' is outside the file.");
             }
-            int start = lines[part.FromLine - 1];
+            int start = lines[firstLine];
             int end = lastLine < lines.Count ? lines[lastLine] : text.Length;
             bool endsInLineBreak = end > start && IsLineBreak(text[end - 1]);
 
-            if (index != 0)
+            if (hasPart)
             {
                 bool endsInCr = assembled.Length != 0 && assembled[assembled.Length - 1] == '\r';
                 // Prevent a CR at the old part boundary from consuming the next part's leading LF.
@@ -157,12 +229,20 @@ public sealed class ShaderProgramSources
                 }
             }
 
-            int selectedLines = lastLine - part.FromLine + 1;
+            hasPart = true;
+            int selectedLines = lastLine - firstLine;
             int newlines = lastLine < lines.Count ? selectedLines : selectedLines - 1;
-            int mappedLines = selectedLines;
-            // A trailing EOF line belongs to the next part when it starts at that position.
-            if (index + 1 < parts.Length && endsInLineBreak && newlines < selectedLines) { mappedLines--; }
-            if (part.FilePath != null) { origins.Add((line, mappedLines, part.FilePath, part.FromLine - 1)); }
+            // Transfer a shared EOF only once the next part survives edits to its slice.
+            if (origins.Count > 0)
+            {
+                var previous = origins[origins.Count - 1];
+                if (previous.Line + previous.Count > line)
+                {
+                    previous.Count--;
+                    origins[origins.Count - 1] = previous;
+                }
+            }
+            if (part.FilePath != null) { origins.Add((line, selectedLines, part.FilePath, firstLine, part.Preferred)); }
 
             AddCharacters(ref outputSize, end - start);
             assembled.Append(text, start, end - start);
@@ -231,20 +311,21 @@ public sealed class ShaderProgramSources
 
     private static bool IsLineBreak(char character) => character is '\r' or '\n';
 
-    private sealed class SourcePart(string? filePath, string? text, int fromLine, int? toLine)
+    private sealed class SourcePart(string? filePath, string? text, int fromLine, int? toLine, bool preferred = false)
     {
         public string? FilePath { get; } = filePath;
         public string? Text { get; } = text;
         public int FromLine { get; } = fromLine;
         public int? ToLine { get; } = toLine;
+        public bool Preferred { get; } = preferred;
     }
 }
 
 public sealed class ShaderProgramText
 {
-    private readonly (int Line, int Count, string FilePath, int SourceLine)[] origins;
+    private readonly (int Line, int Count, string FilePath, int SourceLine, bool Preferred)[] origins;
 
-    internal ShaderProgramText(string text, (int Line, int Count, string FilePath, int SourceLine)[] origins, int lastLine)
+    internal ShaderProgramText(string text, (int Line, int Count, string FilePath, int SourceLine, bool Preferred)[] origins, int lastLine)
     {
         Text = text;
         LastLine = lastLine;
@@ -259,39 +340,23 @@ public sealed class ShaderProgramText
     public bool HasLineDirectives { get; }
 
     /// <summary>A second diagnostic pass can recover physical positions when the server omits #line source IDs.</summary>
-    public string? PhysicalLineProbe()
-    {
-        if (!HasLineDirectives || Text.Contains("__LINE__") || Text.Contains("__FILE__") || Text.Contains("##")) { return null; }
-        var masked = Text.ToCharArray();
-        int cursor = 0, line = 0;
-        foreach (var directive in ShaderDirectives.Read(Text))
-        {
-            if (directive.Name == "include") { return null; }
-            if (directive.Name != "line") { continue; }
-            if (directive.Line != directive.End.Line) { return null; }
-            while (line < directive.Line)
-            {
-                char ch = Text[cursor++];
-                if (ch != '\n' && ch != '\r') { continue; }
-                if (ch == '\r' && cursor < Text.Length && Text[cursor] == '\n') { cursor++; }
-                line++;
-            }
-            string original = Text.Substring(cursor, directive.End.Character);
-            if (!Regex.IsMatch(original, @"^[ \t]*#[ \t]*line[ \t]+[0-9]+(?:[ \t]+[0-9]+)?[ \t]*(?://.*)?$")) { return null; }
-            for (int i = 0; i < original.Length; i++) { masked[cursor + i] = ' '; }
-        }
-        return new string(masked);
-    }
+    public string? PhysicalLineProbe(bool allowIncludes = false) =>
+        HasLineDirectives ? ShaderLineDirectives.PhysicalProbe(Text, allowIncludes) : null;
 
     public bool Contains(string absoluteFilePath) =>
         origins.Any(origin => string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase));
 
     // Subtract every other occurrence of the same source lines. One copy can be
     // inactive while another copy in the same program is still in use.
-    internal IEnumerable<(int Line, int Count, string FilePath, int SourceLine)> UniqueSlices()
+    internal IEnumerable<(int Line, int Count, string FilePath, int SourceLine)> EditorSlices()
     {
         foreach (var part in origins)
         {
+            if (part.Preferred)
+            {
+                yield return (part.Line, part.Count, part.FilePath, part.SourceLine);
+                continue;
+            }
             int first = part.SourceLine;
             int end = first + part.Count;
             var overlaps = origins.Where(other => other.Line != part.Line &&
@@ -310,34 +375,41 @@ public sealed class ShaderProgramText
         }
     }
 
-    internal bool HasUniqueLine(string filePath, int firstLine, int lastLine)
+    internal bool HasEditorLine(string filePath, int firstLine, int lastLine)
     {
         // A line's multiplicity changes only at the start or just after the end of a slice.
-        if (TryProject(filePath, firstLine, out _)) { return true; }
-        bool Unique(int line) => line > firstLine && line <= lastLine && TryProject(filePath, line, out _);
+        if (firstLine > lastLine) { return false; }
+        if (TryProjectForEditor(filePath, firstLine, out _)) { return true; }
+        bool Visible(int line) => line > firstLine && line <= lastLine && TryProjectForEditor(filePath, line, out _);
         foreach (var origin in origins)
         {
             if (string.Equals(origin.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
-                (Unique(origin.SourceLine) || Unique(origin.SourceLine + origin.Count))) { return true; }
+                (Visible(origin.SourceLine) || Visible(origin.SourceLine + origin.Count))) { return true; }
         }
         return false;
     }
 
     /// <summary>Projects a zero-based file line only when it occurs exactly once in the program.</summary>
-    public bool TryProject(string absoluteFilePath, int sourceLine, out int programLine)
+    public bool TryProject(string absoluteFilePath, int sourceLine, out int programLine) =>
+        Project(absoluteFilePath, sourceLine, false, out programLine);
+
+    // Choosing an occurrence disambiguates a read. A text edit would still affect all copies.
+    internal bool TryProjectForEditor(string path, int line, out int projected) =>
+        Project(path, line, true, out projected);
+
+    private bool Project(string absoluteFilePath, int sourceLine, bool allowPreference, out int programLine)
     {
         programLine = -1;
+        bool ambiguous = false;
         foreach (var origin in origins)
         {
             if (sourceLine < origin.SourceLine || sourceLine - origin.SourceLine >= origin.Count ||
                 !string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase)) { continue; }
-            if (programLine >= 0)
-            {
-                programLine = -1;
-                return false;
-            }
+            ambiguous |= programLine >= 0;
             programLine = origin.Line + (sourceLine - origin.SourceLine);
+            if (allowPreference && origin.Preferred) { return true; }
         }
+        if (ambiguous) { programLine = -1; }
         return programLine >= 0;
     }
 

@@ -30,7 +30,7 @@ public sealed class ShaderProgramDiagnostics
                 if (range == null || first < 0 || last < first || last > program.LastLine) { continue; }
                 int startByte = (int?)range["start"]?["character"] ?? 0;
                 int endByte = (int?)range["end"]?["character"] ?? 0;
-                foreach (var part in slices ??= program.UniqueSlices().ToArray())
+                foreach (var part in slices ??= program.EditorSlices().ToArray())
                 {
                     if (part.Line > last || (part.Line == last && endByte == 0)) { break; }
                     int from = Math.Max(first, part.Line);

@@ -69,7 +69,8 @@
           "properties": {
             "file": { "type": "string", "minLength": 1 },
             "fromLine": { "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 1 },
-            "toLine": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Last line to include. Omit to use the end of the file." }
+            "toLine": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Last line to include. Omit to use the end of the file." },
+            "preferred": { "type": "boolean", "default": false, "description": "Use this copy for editor requests on repeated lines. Choose at most one overlapping part per file." }
           }
         }
       ]

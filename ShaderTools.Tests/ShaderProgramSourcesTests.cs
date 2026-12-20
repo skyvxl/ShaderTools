@@ -36,6 +36,44 @@ public sealed class ShaderProgramSourcesTests
     }
 
     [Fact]
+    public void PreferredPartRoundTripsWithoutChangingTheAssembledSource()
+    {
+        var catalog = ShaderProgramSources.Parse(JArray.Parse("""
+            [{"text":"#version 460"},{"file":"forward.frag","toLine":3},
+             {"file":"forward.frag","fromLine":2,"toLine":4},{"file":"forward.frag","fromLine":3,"toLine":5},
+             {"file":"forward.frag","fromLine":6}]
+            """), Root, Entry);
+        Assert.Equal(new[] { 1, 2, 3 }, catalog.RepeatedParts.Select(p => p.Index));
+        Assert.Throws<ArgumentException>(() => catalog.WithPreferredPart(Entry, 0));
+        Assert.Throws<ArgumentException>(() => catalog.WithPreferredPart(Entry, 4));
+        Assert.Throws<ArgumentException>(() => catalog.WithPreferredPart(Camera, 2));
+
+        var chosen = catalog.WithPreferredPart(Entry.ToUpperInvariant(), 3);
+        var wire = chosen.ToJson();
+        Assert.True((bool)wire[3]["preferred"]!);
+        var replay = ShaderProgramSources.Parse(wire, Root, Entry);
+        var preferred = Assert.Single(replay.RepeatedParts, p => p.Preferred);
+        Assert.Equal((Entry, 3, 3, (int?)5), (preferred.FilePath, preferred.Index, preferred.FromLine, preferred.ToLine));
+        Assert.True(JToken.DeepEquals(wire, replay.ToJson()));
+        Assert.True(JToken.DeepEquals(catalog.ToJson(), replay.WithPreferredPart(Entry, null).ToJson()));
+
+        const string text = "a\nb\nc\nd\ne\nf";
+        var program = replay.Compose(_ => text);
+        Assert.Equal(catalog.Compose(_ => text).Text, program.Text);
+        Assert.False(program.TryProject(Entry, 2, out _));
+        foreach (int line in new[] { 3, 5, 7 }) { AssertOrigin(program, line, Entry, 2); }
+    }
+
+    [Theory]
+    [InlineData("""[{"file":"forward.frag","preferred":true},{"file":"FORWARD.FRAG","preferred":true}]""")]
+    [InlineData("""[{"file":"forward.frag","preferred":true,"toLine":2},{"file":"forward.frag","fromLine":3}]""")]
+    [InlineData("""["forward.frag",{"file":"forward.frag","preferred":"true"}]""")]
+    [InlineData("""["forward.frag",{"file":"forward.frag","preferred":1}]""")]
+    [InlineData("""["forward.frag",{"file":"forward.frag","preferred":null}]""")]
+    public void RejectsConflictingDisjointOrMalformedPreferences(string json) =>
+        Assert.Throws<ArgumentException>(() => ShaderProgramSources.Parse(JArray.Parse(json), Root, Entry));
+
+    [Fact]
     public void MapsRangesOnlyWithinOnePartEvenWhenAdjacentSlicesShareAFile()
     {
         var recipe = ShaderProgramSources.Parse(JArray.Parse("""
@@ -82,7 +120,6 @@ public sealed class ShaderProgramSourcesTests
 
     [Theory]
     [InlineData("#line MACRO")]
-    [InlineData("#line 20 \\\n 4")]
     [InlineData("#line 20\n#include \"file.glsl\"")]
     [InlineData("#line 20\nint i = __LINE__;")]
     [InlineData("#line 20\nint i = __FILE__;")]

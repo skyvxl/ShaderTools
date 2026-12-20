@@ -50,6 +50,14 @@ public sealed class ShaderVariant
 
     public ShaderProgramSources? Sources { get; }
 
+    public ShaderVariant WithPreferredPart(string filePath, int? index)
+    {
+        if (Sources == null) { throw new InvalidOperationException("Only a program with ordered sources can select a source part."); }
+        var sources = Sources.WithPreferredPart(filePath, index);
+        return sources == Sources ? this : new ShaderVariant(Name, FilePath, EntryPoint, Stage, Defines, Includes,
+            _shadingLanguage, CanExport, sources, CatalogPath);
+    }
+
     public bool IsSameProgram(ShaderVariant? other) =>
         Sources != null && other?.Sources != null &&
         string.Equals(CatalogPath, other.CatalogPath, StringComparison.OrdinalIgnoreCase) &&

@@ -1,6 +1,7 @@
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -39,7 +40,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         else
         {
             if (Line(original.SelectToken("params.position")) is not int line ||
-                !program.TryProject(source, line, out int projected)) { return null; }
+                !program.TryProjectForEditor(source, line, out int projected)) { return null; }
             request["params"]!["position"]!["line"] = projected;
         }
         return request;
@@ -63,14 +64,14 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
                 }
                 break;
             case "textDocument/completion":
-                if (Line(original.SelectToken("params.position")) is int line && program.TryProject(source, line, out int anchor))
+                if (Line(original.SelectToken("params.position")) is int line && program.TryProjectForEditor(source, line, out int anchor))
                 {
                     RestoreCompletion(result, source, anchor);
                 }
                 else { reply["result"] = JValue.CreateNull(); }
                 break;
             case "textDocument/documentHighlight":
-                if (result is JArray highlights) { Filter(highlights, h => RestoreRange(h["range"], source, out _)); }
+                if (result is JArray highlights) { FilterLocations(highlights, h => RestoreRange(h["range"], source, out _)); }
                 break;
             case "textDocument/inlayHint":
                 if (result is JArray hints)
@@ -83,7 +84,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
                 }
                 break;
             default:
-                if (result is JArray locations) { Filter(locations, item => RestoreLocation(item, source)); }
+                if (result is JArray locations) { FilterLocations(locations, item => RestoreLocation(item, source)); }
                 else if (result is JObject target && !RestoreLocation(target, source)) { reply["result"] = JValue.CreateNull(); }
                 break;
         }
@@ -96,7 +97,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         if (original.SelectToken("params.range") is not JObject range ||
             !Boundary(range["start"], out start) || !Boundary(range["end"], out end) ||
             start.CompareTo(end) >= 0) { return false; }
-        return program.HasUniqueLine(source, start.Line, end.Byte == 0 ? end.Line - 1 : end.Line);
+        return program.HasEditorLine(source, start.Line, end.Byte == 0 ? end.Line - 1 : end.Line);
 
         // Request columns are scalars, returned hint columns are UTF-8 bytes.
         // Only the two boundary lines need column conversion for filtering.
@@ -104,7 +105,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         {
             boundary = default;
             if (Line(point) is not int line || Column(point) is not int column) { return false; }
-            if (column > 0 && program.TryProject(source, line, out int projected))
+            if (column > 0 && program.TryProjectForEditor(source, line, out int projected))
             {
                 if (!PositionEncodingConverter.TryScalarToUtf16(program.Text, projected, column, out int length) ||
                     !PositionEncodingConverter.TryGetLine(program.Text, projected, out int offset, out _)) { return false; }
@@ -120,7 +121,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         if (Line(hint["position"]) is not int anchor || Column(hint["position"]) is not int column ||
             !program.TryMap(anchor, out var file, out int line) || !SameFile(file, source) ||
             (line, column).CompareTo(start) < 0 || (line, column).CompareTo(end) >= 0 ||
-            !program.TryProject(file, line, out _)) { return false; }
+            !program.TryProjectForEditor(file, line, out int selected) || selected != anchor) { return false; }
         hint["position"]!["line"] = line;
         if (hint["textEdits"] is JArray edits)
         {
@@ -236,6 +237,12 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
                     ? $"{Path.GetFileName(path)}:{mapped}:{m.Groups[2].Value}" : "");
         }
         if (text != original) { token.Replace(new JValue(text)); }
+    }
+
+    private static void FilterLocations(JArray items, Func<JObject, bool> restore)
+    {
+        var seen = new HashSet<JToken>(JToken.EqualityComparer);
+        Filter(items, item => restore(item) && seen.Add(item));
     }
 
     private static void Filter(JArray items, Func<JObject, bool> keep)

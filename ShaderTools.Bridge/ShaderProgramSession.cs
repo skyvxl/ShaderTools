@@ -79,8 +79,8 @@ internal sealed class ShaderProgramSession : IDisposable
         var program = parts.Compose(file =>
         {
             token.ThrowIfCancellationRequested();
-            return buffers.TryGetValue(file, out var buffer) ? buffer.Text : ReadSource(file);
-        });
+            return ReadSource(file);
+        }, buffers);
         await SetTextAsync(Uri, program.Text, token).ConfigureAwait(false);
         hasIncludes = program.Text.IndexOf("include", StringComparison.Ordinal) >= 0;
         dependencies = hasIncludes ? null : new HashSet<string>();

@@ -19,35 +19,22 @@ namespace ShaderTools.Core.Protocol
         private const int MaximumDiskDocuments = 128;
 
         private readonly object gate = new object();
-        private readonly Dictionary<string, string> openDocuments = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, int> documentVersions = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ShaderDocumentSnapshot> openDocuments = new(StringComparer.OrdinalIgnoreCase);
         private long documentGeneration;
         public long DocumentGeneration { get { lock (gate) { return documentGeneration; } } }
         public int? GetDocumentVersion(string uri)
         {
-            lock (gate) { return documentVersions.TryGetValue(NormalizeUri(uri) ?? uri, out int version) ? version : (int?)null; }
+            lock (gate) { return openDocuments.TryGetValue(NormalizeUri(uri) ?? uri, out var document) ? document.Version : (int?)null; }
         }
 
         internal string? GetOpenText(string uri)
         {
-            lock (gate) { return openDocuments.TryGetValue(NormalizeUri(uri) ?? uri, out string text) ? text : null; }
+            lock (gate) { return openDocuments.TryGetValue(NormalizeUri(uri) ?? uri, out var document) ? document.Text : null; }
         }
 
         public IReadOnlyList<ShaderDocumentSnapshot> CaptureOpenDocuments()
         {
-            lock (gate)
-            {
-                List<ShaderDocumentSnapshot> snapshots = [];
-                foreach (KeyValuePair<string, string> pair in openDocuments)
-                {
-                    if (documentVersions.TryGetValue(pair.Key, out int version))
-                    {
-                        snapshots.Add(new ShaderDocumentSnapshot(pair.Key, pair.Value, version));
-                    }
-                }
-
-                return snapshots;
-            }
+            lock (gate) { return new List<ShaderDocumentSnapshot>(openDocuments.Values); }
         }
         private readonly Dictionary<string, RequestContext> pendingRequests = new Dictionary<string, RequestContext>(StringComparer.Ordinal);
         private readonly LinkedList<string> pendingOrder = new LinkedList<string>();
@@ -156,8 +143,7 @@ namespace ShaderTools.Core.Protocol
                 return;
             }
 
-            SetOpenDocument(uri, text);
-            documentVersions[uri] = (int?)document?["version"] ?? 0;
+            SetOpenDocument(new ShaderDocumentSnapshot(uri, text, (int?)document?["version"] ?? 0));
             documentGeneration++;
         }
 
@@ -170,7 +156,8 @@ namespace ShaderTools.Core.Protocol
                 return;
             }
 
-            _=openDocuments.TryGetValue(uri, out string? workingText);
+            _=openDocuments.TryGetValue(uri, out var working);
+            int version = (int?)parameters.SelectToken("textDocument.version") ?? 0;
             JArray convertedChanges = (JArray)changes.DeepClone();
             for (int index = 0; index < changes.Count; index++)
             {
@@ -195,29 +182,29 @@ namespace ShaderTools.Core.Protocol
                         return;
                     }
 
-                    workingText = replacement;
+                    working = working?.Change(replacement, version) ?? new ShaderDocumentSnapshot(uri, replacement, version);
                     continue;
                 }
 
-                if (workingText == null || converted["range"] is not JObject convertedRange)
+                if (working == null || converted["range"] is not JObject convertedRange)
                 {
                     InvalidateOpenDocument(uri);
                     return;
                 }
 
-                if (!TryConvertRange(convertedRange, workingText, toServer: true) ||
-                    !TryApplyUtf16Edit(workingText, originalRange, replacement, out workingText))
+                if (!TryConvertRange(convertedRange, working.Text, toServer: true) ||
+                    !TryApplyUtf16Edit(working.Text, originalRange, replacement, out var updated))
                 {
                     InvalidateOpenDocument(uri);
                     return;
                 }
+                working = working.Change(updated, version, originalRange, replacement);
             }
 
             parameters!["contentChanges"] = convertedChanges;
-            if (workingText != null)
+            if (working != null)
             {
-                SetOpenDocument(uri, workingText);
-                documentVersions[uri] = (int?)parameters.SelectToken("textDocument.version") ?? 0;
+                SetOpenDocument(working.Version == version ? working : working.Change(working.Text, version));
                 documentGeneration++;
             }
         }
@@ -231,7 +218,6 @@ namespace ShaderTools.Core.Protocol
             }
 
             _=openDocuments.Remove(uri);
-            _=documentVersions.Remove(uri);
             documentGeneration++;
             List<string> removals = [];
             foreach (KeyValuePair<string, RequestContext> pair in pendingRequests)
@@ -1097,9 +1083,9 @@ namespace ShaderTools.Core.Protocol
                 return context.Text;
             }
 
-            if (openDocuments.TryGetValue(normalized, out string? openText))
+            if (openDocuments.TryGetValue(normalized, out var document))
             {
-                return openText;
+                return document.Text;
             }
 
             return GetDiskText(normalized);
@@ -1146,33 +1132,20 @@ namespace ShaderTools.Core.Protocol
             }
         }
 
-        private void SetOpenDocument(string normalizedUri, string text)
+        private void SetOpenDocument(ShaderDocumentSnapshot document)
         {
-            if (!openDocuments.ContainsKey(normalizedUri) && openDocuments.Count >= MaximumOpenDocuments)
+            if (!openDocuments.ContainsKey(document.Uri) && openDocuments.Count >= MaximumOpenDocuments)
             {
-                string? oldest = null;
-                using (Dictionary<string, string>.KeyCollection.Enumerator enumerator = openDocuments.Keys.GetEnumerator())
-                {
-                    if (enumerator.MoveNext())
-                    {
-                        oldest = enumerator.Current;
-                    }
-                }
-
-                if (oldest != null)
-                {
-                    _=openDocuments.Remove(oldest);
-                    _=documentVersions.Remove(oldest);
-                }
+                using var enumerator = openDocuments.Keys.GetEnumerator();
+                if (enumerator.MoveNext()) { _=openDocuments.Remove(enumerator.Current); }
             }
 
-            openDocuments[normalizedUri] = text;
+            openDocuments[document.Uri] = document;
         }
 
         private void InvalidateOpenDocument(string normalizedUri)
         {
             _=openDocuments.Remove(normalizedUri);
-            _=documentVersions.Remove(normalizedUri);
             documentGeneration++;
         }
 
@@ -1249,7 +1222,6 @@ namespace ShaderTools.Core.Protocol
         private void Clear()
         {
             openDocuments.Clear();
-            documentVersions.Clear();
             documentGeneration++;
             pendingRequests.Clear();
             pendingOrder.Clear();
