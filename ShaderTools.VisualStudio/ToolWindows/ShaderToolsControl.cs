@@ -22,6 +22,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 6, 12, 12) };
         private readonly TextBlock active = new TextBlock { Text = "Automatic shader context", FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8) };
         private readonly TreeView variants = new TreeView { Margin = new Thickness(8) };
+        private readonly TreeViewItem otherPrograms = new TreeViewItem { Header = "Other active programs", IsExpanded = true };
         private readonly TreeView symbols = new TreeView { Margin = new Thickness(8) };
         private readonly TextBlock detail = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 52, Margin = new Thickness(12, 4, 12, 8), Opacity = 0.85 };
         private readonly TextBlock notice = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12) };
@@ -33,9 +34,9 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TabItem branchTab;
         private Button activateButton;
         private Button checkProgramButton;
+        private Button deactivateButton;
         private CancellationTokenSource programCheck;
         private ShaderVariant selected;
-        private ShaderVariant activated => ShaderLanguageClient.Instance?.ActiveVariant;
         private string catalogPath;
         private string catalogRoot;
         private WorkspaceMonitor workspaceMonitor;
@@ -43,6 +44,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private bool attached;
         private long refreshVersion;
         private long activationVersion;
+        private readonly SemaphoreSlim activationGate = new SemaphoreSlim(1, 1);
 
         public ShaderToolsControl()
         {
@@ -127,9 +129,11 @@ namespace ShaderTools.VisualStudio.ToolWindows
             activateButton = Button("Activate", "Use the selected variant for editing", ActivateSelectedAsync);
             checkProgramButton = Button("Check program", "Check GLSL with the selected sources and defines without changing the active variant", CheckSelectedProgramAsync);
             checkProgramButton.IsEnabled = false;
+            deactivateButton = Button("Deactivate", "Stop only the selected program", DeactivateSelectedAsync);
             _=tools.Children.Add(activateButton);
             _=tools.Children.Add(checkProgramButton);
-            _=tools.Children.Add(Button("Automatic", "Stop using the selected variant or program and analyze files individually", ClearVariantAsync));
+            _=tools.Children.Add(deactivateButton);
+            _=tools.Children.Add(Button("Automatic", "Clear all active programs and variants and analyze files individually", ClearVariantAsync));
             _=tools.Children.Add(Button("Refresh", "Reload the variant database", () => ReloadVariantsAsync(true)));
             _=tools.Children.Add(Button("Edit…", "Create or edit project variants", () => ShaderCommands.EditProjectFileAsync(true)));
             _=tools.Children.Add(Button("Load…", "Load a Shader Tools or shader-validator variant database", LoadCatalogAsync));
@@ -262,15 +266,81 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private void UpdateStatus()
         {
             status.Text = ShaderLanguageClient.Instance?.Status ?? "Open a GLSL or HLSL shader to start. F12 jumps to definitions; Ctrl+Space opens completions.";
-            ShaderVariant variant = activated;
+            var selection = ShaderLanguageClient.Instance?.Selection;
+            ShaderVariant variant = selection?.Active;
             branch.UpdateSelection();
             active.Text = variant == null ? "Automatic shader context" :
+                selection.Programs.Count > 1 ? selection.Programs.Count + " active · Shared files prefer " + variant.Name :
                 variant.Sources != null ? "Active program · " + variant.Name + " · " + variant.Stage + " · " +
                     variant.Sources.Files.Count + (variant.Sources.Files.Count == 1 ? " file" : " files") :
-                (ShaderLanguageClient.Instance.Selection.IsTemporary ? "Temporary: " : "Active: ") +
+                (selection.IsTemporary ? "Temporary: " : "Active: ") +
                     variant.Name + " · " + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
-            active.ToolTip = variant?.Sources == null ? variant?.FilePath : string.Join(Environment.NewLine, variant.Sources.Files);
+            active.ToolTip = variant?.Sources == null ? variant?.FilePath :
+                selection.Programs.Count == 1 ? string.Join(Environment.NewLine, variant.Sources.Files) :
+                "Each entry uses its own program. For other files, the first matching program wins." +
+                Environment.NewLine + "Activate a program again to give it priority." +
+                Environment.NewLine + string.Join(Environment.NewLine, selection.Programs.Reverse().Select((v, i) => $"{i + 1}. {v.Name} · {v.FilePath}"));
+            UpdateProgramRows(selection);
             UpdateProgramButtons();
+        }
+
+        private static string VariantCaption(ShaderVariant entry)
+        {
+            string parts = entry.Sources == null ? "" : "  ·  " + entry.Sources.Count + (entry.Sources.Count == 1 ? " part" : " parts");
+            return entry.Name + "  ·  " + (entry.Stage ?? "auto") + parts;
+        }
+
+        private static TreeViewItem VariantItem(ShaderVariant entry)
+        {
+            string caption = VariantCaption(entry);
+            return new TreeViewItem
+            {
+                Header = new TextBlock { Text = caption, TextTrimming = TextTrimming.CharacterEllipsis },
+                Tag = entry, ToolTip = caption + Environment.NewLine + entry.FilePath + Environment.NewLine + entry.EntryPoint
+            };
+        }
+
+        private void UpdateProgramRows(VariantSelection selection)
+        {
+            var programs = selection?.Programs.Reverse().ToArray() ?? Array.Empty<ShaderVariant>();
+            var missing = programs.ToList();
+            void Mark(TreeViewItem row)
+            {
+                if (row.Tag is not ShaderVariant entry || entry.Sources == null) { return; }
+                int index = Array.FindIndex(programs, entry.IsSameProgram);
+                var label = (TextBlock)row.Header;
+                if (index >= 0)
+                {
+                    missing.Remove(programs[index]);
+                    label.FontWeight = FontWeights.SemiBold;
+                    label.Text = (programs.Length == 1 ? "Active · " : $"Active {index + 1} · ") + VariantCaption(entry);
+                }
+                else if (label.FontWeight == FontWeights.SemiBold)
+                {
+                    label.ClearValue(TextBlock.FontWeightProperty);
+                    label.Text = VariantCaption(entry);
+                }
+            }
+
+            foreach (TreeViewItem group in variants.Items)
+            {
+                if (group == otherPrograms) { continue; }
+                foreach (TreeViewItem row in group.Items) { Mark(row); }
+            }
+            // Keep programs from other catalogs accessible when switching nested projects.
+            foreach (TreeViewItem item in otherPrograms.Items.Cast<TreeViewItem>().ToArray())
+            {
+                if (!missing.Contains((ShaderVariant)item.Tag)) { otherPrograms.Items.Remove(item); }
+                else { Mark(item); }
+            }
+            foreach (var program in missing.ToArray())
+            {
+                var item = VariantItem(program);
+                Mark(item);
+                _=otherPrograms.Items.Add(item);
+            }
+            if (otherPrograms.Items.Count == 0) { variants.Items.Remove(otherPrograms); }
+            else if (!variants.Items.Contains(otherPrograms)) { variants.Items.Insert(0, otherPrograms); }
         }
 
         private async Task ReloadVariantsAsync(bool updateActive)
@@ -290,14 +360,14 @@ namespace ShaderTools.VisualStudio.ToolWindows
             if (string.IsNullOrEmpty(root)) { notice.Text = "Open a solution, folder or shader to load its variants."; return; }
             string activeFile = await WorkspaceContext.GetActiveFileAsync();
             // A shared part may sit outside the entry shader's nested project.
-            if (selection?.Active?.Sources != null &&
-                string.Equals(root, ShaderLanguageClient.Instance?.WorkspaceRoot, StringComparison.OrdinalIgnoreCase) &&
-                (ShaderContentTypes.ForPath(activeFile) == null ||
-                selection.Active.Sources.Files.Contains(activeFile, StringComparer.OrdinalIgnoreCase)))
+            string path = catalogPath;
+            if (path == null && selection?.Active?.Sources != null &&
+                string.Equals(root, ShaderLanguageClient.Instance?.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
             {
-                activeFile = selection.Active.FilePath;
+                var owner = selection.ForSource(activeFile) ?? (ShaderContentTypes.ForPath(activeFile) == null ? selection.Active : null);
+                path = owner?.CatalogPath;
             }
-            string path = catalogPath ?? VariantCatalog.FindProjectCatalog(root, ShaderContentTypes.ForPath(activeFile) == null ? null : activeFile);
+            path ??= VariantCatalog.FindProjectCatalog(root, ShaderContentTypes.ForPath(activeFile) == null ? null : activeFile);
             string project = BranchInspection.CatalogDirectory(path, root);
             System.Collections.Generic.IReadOnlyList<ShaderVariant> entries = await Task.Run(() => VariantCatalog.Load(path, project), lifetime.Token);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(lifetime.Token);
@@ -311,27 +381,24 @@ namespace ShaderTools.VisualStudio.ToolWindows
             foreach (IGrouping<string, ShaderVariant> group in entries.GroupBy(v => v.FilePath))
             {
                 TreeViewItem file = new TreeViewItem { Header = Path.GetFileName(group.Key), ToolTip = group.Key, IsExpanded = true };
-                foreach (ShaderVariant entry in group)
-                {
-                    string parts = entry.Sources == null ? "" : "  ·  " + entry.Sources.Count + (entry.Sources.Count == 1 ? " part" : " parts");
-                    string caption = entry.Name + "  ·  " + (entry.Stage ?? "auto") + parts;
-                    _=file.Items.Add(new TreeViewItem
-                    {
-                        Header = new TextBlock { Text = caption, TextTrimming = TextTrimming.CharacterEllipsis },
-                        Tag = entry, ToolTip = caption + Environment.NewLine + entry.EntryPoint
-                    });
-                }
+                foreach (ShaderVariant entry in group) { _=file.Items.Add(VariantItem(entry)); }
 
                 _=variants.Items.Add(file);
             }
+            UpdateStatus();
             if (entries.Count == 0)
             {
-                notice.Text = "No variants yet. Use Edit… to define an entry point, stage, includes and macros. Ordinary shaders work with automatic context.";
+                notice.Text = "No variants in this catalog. Use Edit… to add one.";
             }
 
             if (updateActive && selection?.Active != null && selection.Previous == null &&
                 selection == ShaderLanguageClient.Instance?.Selection)
             {
+                if (selection.Programs.Count > 0)
+                {
+                    await ShaderLanguageClient.Instance.RefreshProgramsAsync(selection, path, entries, lifetime.Token);
+                    return;
+                }
                 ShaderVariant updated = entries.FirstOrDefault(v =>
                     v.FilePath.Equals(selection.Active.FilePath, StringComparison.OrdinalIgnoreCase) && v.Name == selection.Active.Name);
                 if (updated != null)
@@ -362,9 +429,32 @@ namespace ShaderTools.VisualStudio.ToolWindows
             return selected == null ? Task.CompletedTask : ActivateAsync(selected);
         }
 
+        private async Task DeactivateSelectedAsync()
+        {
+            var client = ShaderLanguageClient.Instance;
+            if (selected?.Sources == null || client?.Selection.IsProgramActive(selected) != true) { return; }
+            activationVersion++;
+            InvalidateProgramCheck();
+            await client.DeactivateProgramAsync(selected, lifetime.Token);
+        }
+
         private async Task ActivateAsync(ShaderVariant variant, bool focusProgram = true)
         {
-            long intent = ++activationVersion;
+            // A second activation during a cold start must wait for the first program to connect.
+            long intent = activationVersion;
+            await activationGate.WaitAsync(lifetime.Token);
+            try
+            {
+                if (intent == activationVersion && attached && !disposed)
+                {
+                    await ActivateCoreAsync(variant, focusProgram, intent);
+                }
+            }
+            finally { _=activationGate.Release(); }
+        }
+
+        private async Task ActivateCoreAsync(ShaderVariant variant, bool focusProgram, long intent)
+        {
             InvalidateProgramCheck();
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, BackgroundWork.Token);
             ShaderLanguageClient client = await ShaderLanguageClient.StartForVariantAsync(variant, cancellation.Token);
@@ -376,7 +466,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
             // A shared file in a background tab should not keep an unrelated editor in front.
             string current = await WorkspaceContext.GetActiveFileAsync();
-            if (intent == activationVersion && !variant.Sources.Files.Contains(current, StringComparer.OrdinalIgnoreCase))
+            if (intent == activationVersion && !variant.IsSameProgram(client.Selection.ForSource(current)))
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellation.Token);
                 VsShellUtilities.OpenDocument(ServiceProvider.GlobalProvider, ShaderLanguageClient.ActivationFile(variant));
@@ -385,9 +475,14 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         private void UpdateProgramButtons()
         {
+            var selection = ShaderLanguageClient.Instance?.Selection;
+            bool running = selected?.Sources != null && selection?.IsProgramActive(selected) == true;
+            deactivateButton.IsEnabled = running;
             activateButton.IsEnabled = selected != null;
-            activateButton.ToolTip = selected?.Sources == null ? "Use the selected entry point, stage and macros" :
-                "Use the assembled program for diagnostics, IntelliSense and navigation in its source files";
+            activateButton.ToolTip = selected?.Sources == null ?
+                (selection?.Programs.Count > 0 ? "Stop all programs and use the selected variant" : "Use the selected entry point, stage and macros") :
+                running ? "Give this program priority for shared files" :
+                "Activate this program alongside other entry files. Only one variant per entry can be active.";
             checkProgramButton.IsEnabled = programCheck == null && ShaderLanguageClient.Instance?.IsReady == true && selected?.CanCheckProgram == true;
         }
 

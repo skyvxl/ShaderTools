@@ -195,7 +195,8 @@ namespace ShaderTools.VisualStudio.LanguageClient
             long intent = Interlocked.Read(ref variantIntentVersion);
             if (selection.Active != null)
             {
-                BackgroundWork.Run(() => SetVariantCoreAsync(selection, intent, lifetime.Token), "ShaderTools/RestoreVariant");
+                BackgroundWork.Run(() => SetVariantCoreAsync(current => current, intent, lifetime.Token, restore: true),
+                    "ShaderTools/RestoreVariant");
             }
 
             return Task.CompletedTask;
@@ -310,13 +311,34 @@ namespace ShaderTools.VisualStudio.LanguageClient
 
         public Task SetVariantAsync(ShaderVariant variant, CancellationToken token)
         {
-            return SetVariantCoreAsync(new VariantSelection(variant), Interlocked.Increment(ref variantIntentVersion), token);
+            // Program activations accumulate in gate order. Only a reset or a native variant
+            // supersedes an earlier activation while VS is opening the first document.
+            long intent = variant?.Sources == null
+                ? Interlocked.Increment(ref variantIntentVersion) : Interlocked.Read(ref variantIntentVersion);
+            return SetVariantCoreAsync(current => current.Activate(variant), intent, token, openSource: true);
         }
 
-        private Task NotifyVariantAsync(ShaderVariant variant)
+        internal Task DeactivateProgramAsync(ShaderVariant variant, CancellationToken token) =>
+            SetVariantCoreAsync(current => current.Deactivate(variant), Interlocked.Read(ref variantIntentVersion), token);
+
+        internal Task RefreshProgramsAsync(VariantSelection expected, string catalogPath,
+            IReadOnlyList<ShaderVariant> catalog, CancellationToken token)
         {
-            var parameters = new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() };
-            if (variant?.Sources != null) { parameters["sources"] = variant.Sources.ToJson(); }
+            return SetVariantCoreAsync(current => current == expected ? current.RefreshPrograms(catalogPath, catalog) : current,
+                Interlocked.Read(ref variantIntentVersion), token, refreshCatalog: catalogPath);
+        }
+
+        internal Task RestoreSelectionAsync(VariantSelection previous, CancellationToken token) =>
+            SetVariantCoreAsync(_ => previous, Interlocked.Increment(ref variantIntentVersion), token);
+
+        private Task NotifyVariantAsync(VariantSelection selection, string refreshCatalog = null)
+        {
+            var parameters = selection.ToProtocol(refreshCatalog);
+            if (selection.Programs.Count > 1 && System.Text.Encoding.UTF8.GetByteCount(
+                parameters.ToString(Newtonsoft.Json.Formatting.None)) > ShaderTools.Core.Protocol.LspFraming.MaximumPayloadLength - 1024)
+            {
+                throw new InvalidOperationException("The active programs exceed the message size limit. Move generated shader text to files or deactivate another program.");
+            }
             return NotifyAsync("textDocument/didChangeShaderVariant", parameters);
         }
 
@@ -377,16 +399,17 @@ namespace ShaderTools.VisualStudio.LanguageClient
                     return inactive;
                 }
                 Task SendAsync(ShaderVariant value) => connection == rpc && expected == Selection
-                    ? NotifyVariantAsync(value) : throw new OperationCanceledException();
+                    ? NotifyVariantAsync(value == expected.Active ? expected : new VariantSelection(value))
+                    : throw new OperationCanceledException();
                 Selection = await expected.TryBranchAsync(plan, SendAsync, CheckAsync, linked.Token);
                 SetState(IsReady, Status);
             }
             finally { _=variantGate.Release(); }
         }
 
-        private async Task SetVariantCoreAsync(VariantSelection selection, long intent, CancellationToken token)
+        private async Task SetVariantCoreAsync(Func<VariantSelection, VariantSelection> update, long intent,
+            CancellationToken token, bool openSource = false, bool restore = false, string refreshCatalog = null)
         {
-            ShaderVariant variant = selection.Active;
             await variantGate.WaitAsync(token);
             try
             {
@@ -395,9 +418,12 @@ namespace ShaderTools.VisualStudio.LanguageClient
                     return;
                 }
 
+                var selection = update(Selection);
+                if (!restore && selection == Selection) { return; }
+                ShaderVariant variant = selection.Active;
                 // A shared part is a valid editing surface even while the entry file is closed.
                 // A restart will replay the open buffers after restoring the selected program.
-                if (variant != null && (variant.Sources == null || (selection != Selection && !HasOpenSource(variant.Sources))))
+                if (variant != null && (variant.Sources == null || (openSource && !HasOpenSource(variant.Sources))))
                 {
                     await EnsureDocumentAsync(ActivationFile(variant), token);
                 }
@@ -409,13 +435,14 @@ namespace ShaderTools.VisualStudio.LanguageClient
 
                 if (IsReady)
                 {
-                    await NotifyVariantAsync(variant);
+                    await NotifyVariantAsync(selection, refreshCatalog);
                 }
                 else if (variant != null)
                 {
                     throw new InvalidOperationException("The shader language server is not ready.");
                 }
 
+                if (intent != Interlocked.Read(ref variantIntentVersion)) { return; }
                 Selection = selection;
                 SetState(IsReady, Status);
             }

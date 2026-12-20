@@ -12,7 +12,7 @@ namespace ShaderTools.Core.Protocol
     public static class LspFraming
     {
         private const int MaximumHeaderLength = 8192;
-        private const int MaximumPayloadLength = 32 * 1024 * 1024;
+        public const int MaximumPayloadLength = 32 * 1024 * 1024;
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static async Task<JObject?> ReadAsync(Stream stream, CancellationToken cancellationToken, bool allowUtf8Preamble = false)

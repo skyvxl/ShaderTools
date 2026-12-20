@@ -247,9 +247,10 @@ namespace ShaderTools.VisualStudio.Editor
 
         private static void RefreshOtherSources(string changedUri)
         {
-            var files = LanguageClient.ShaderLanguageClient.Instance?.ActiveVariant?.Sources?.Files;
-            if (files == null || files.Count < 2 || !Options.ShaderOptions.Current.EnableInlayHints ||
-                !IsSource(changedUri))
+            var selection = LanguageClient.ShaderLanguageClient.Instance?.Selection;
+            if (selection == null || selection.Programs.Count == 0 || !Options.ShaderOptions.Current.EnableInlayHints ||
+                !Uri.TryCreate(changedUri, UriKind.Absolute, out var changed) || !changed.IsFile ||
+                selection.ForSource(changed.LocalPath) == null)
             {
                 return;
             }
@@ -258,14 +259,13 @@ namespace ShaderTools.VisualStudio.Editor
             foreach (var tagger in ShaderClientReadiness.Snapshot().OfType<ShaderInlayHintTagger>())
             {
                 string uri = tagger.ownerState.DocumentUri;
-                if (!ShaderEditorBufferState.UriEquals(uri, changedUri) && IsSource(uri))
+                if (!ShaderEditorBufferState.UriEquals(uri, changedUri) &&
+                    Uri.TryCreate(uri, UriKind.Absolute, out var file) && file.IsFile &&
+                    selection.ForSource(file.LocalPath)?.Sources.Files.Contains(changed.LocalPath, StringComparer.OrdinalIgnoreCase) == true)
                 {
                     tagger.ScheduleRefresh(DebounceMilliseconds, reloadCatalog: true);
                 }
             }
-
-            bool IsSource(string value) => Uri.TryCreate(value, UriKind.Absolute, out Uri uri) && uri.IsFile &&
-                files.Contains(uri.LocalPath, StringComparer.OrdinalIgnoreCase);
         }
 
         private void OnViewClosed(object sender, EventArgs e)

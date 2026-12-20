@@ -171,7 +171,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             var client = ShaderCommands.Client();
             var previous = client.Selection.Previous;
             if (previous == null) { return; }
-            await client.SetVariantAsync(previous.Active, token);
+            await client.RestoreSelectionAsync(previous, token);
             ClearPreview();
             status.Text = "Restored " + (previous.Active?.Name ?? "automatic shader context") + ".";
         }
