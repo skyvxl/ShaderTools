@@ -327,8 +327,17 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         var previous = live;
         var programs = new List<LiveShaderProgram>();
         var entries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var recipes = SelectedPrograms().Reverse().ToArray();
+        if (recipes.Length > 1)
+        {
+            // On .NET Framework each compiler's redirected pipes can occupy worker threads
+            // while idle. Leave room for the relay and compiler startup during a batch restore.
+            ThreadPool.GetMinThreads(out int workers, out int io);
+            int minimum = 3 * recipes.Length + 8;
+            if (workers < minimum) { ThreadPool.SetMinThreads(minimum, io); }
+        }
         // The last entry takes priority if a client repeats a stage.
-        foreach (var recipe in SelectedPrograms().Reverse())
+        foreach (var recipe in recipes)
         {
             if (recipe["shaderVariant"] is not JObject selected ||
                 (string?)selected["shadingLanguage"] != "Glsl" || (string?)selected["entryPoint"] != "main" ||
