@@ -37,7 +37,7 @@ public static class VariantCatalog
 
     private static readonly HashSet<string> NativeProperties = new HashSet<string>(StringComparer.Ordinal)
     {
-        "name", "file", "entryPoint", "stage", "defines", "includes",
+        "name", "file", "entryPoint", "stage", "defines", "includes", "sources",
     };
 
     private static readonly HashSet<string> DatabaseFileProperties = new HashSet<string>(StringComparer.Ordinal)
@@ -205,6 +205,38 @@ public static class VariantCatalog
         bool canExport)
     {
         string? stage = NormalizeStage(entry["stage"], catalogPath, propertyPath + ".stage");
+        string language = LanguageForPath(shaderFile) ?? throw ConfigurationJson.Invalid(catalogPath, shaderPropertyPath,
+            $"extension '{Path.GetExtension(shaderFile)}' is not supported");
+        ShaderProgramSources? sources = null;
+        if (entry["sources"] is JToken sourceToken)
+        {
+            string sourcesPropertyPath = propertyPath + ".sources";
+            if (sourceToken is not JArray sourceArray)
+            {
+                throw ConfigurationJson.Invalid(catalogPath, sourcesPropertyPath, "must be an array");
+            }
+            if (language != "Glsl" || entryPoint != "main")
+            {
+                throw ConfigurationJson.Invalid(catalogPath, sourcesPropertyPath, "requires a GLSL shader with entry point 'main'");
+            }
+            stage ??= InferStage(shaderFile);
+            if (stage == null && Path.GetExtension(shaderFile).Equals(".glsl", StringComparison.OrdinalIgnoreCase))
+            {
+                stage = InferStage(Path.GetFileNameWithoutExtension(shaderFile));
+            }
+            if (stage == null)
+            {
+                throw ConfigurationJson.Invalid(catalogPath, propertyPath + ".stage", "requires an explicit stage when the filename does not specify one");
+            }
+            try
+            {
+                sources = ShaderProgramSources.Parse(sourceArray, Path.GetDirectoryName(catalogPath)!, shaderFile);
+            }
+            catch (ArgumentException exception)
+            {
+                throw ConfigurationJson.Invalid(catalogPath, sourcesPropertyPath, exception.Message.TrimEnd('.'));
+            }
+        }
         JObject definesJson = ConfigurationJson.OptionalStringMap(entry, "defines", catalogPath, propertyPath);
         JArray includesJson = ConfigurationJson.OptionalStringArray(entry, "includes", catalogPath, propertyPath);
 
@@ -238,9 +270,9 @@ public static class VariantCatalog
             stage,
             new ReadOnlyDictionary<string, string>(defines),
             new ReadOnlyCollection<string>(includes),
-            LanguageForPath(shaderFile) ?? throw ConfigurationJson.Invalid(catalogPath, shaderPropertyPath,
-                $"extension '{Path.GetExtension(shaderFile)}' is not supported"),
-            canExport);
+            language,
+            canExport,
+            sources);
     }
 
     private static string? NormalizeStage(JToken? token, string filePath, string propertyPath)
@@ -310,6 +342,14 @@ public static class VariantCatalog
 
         return null;
     }
+
+    internal static string? InferStage(string shaderFile) => Path.GetExtension(shaderFile).ToLowerInvariant() switch
+    {
+        ".frag" => "fragment", ".vert" => "vertex", ".comp" => "compute", ".geom" => "geometry",
+        ".tesc" => "tesselationControl", ".tese" => "tesselationEvaluation", ".task" => "task", ".mesh" => "mesh",
+        ".rgen" => "rayGeneration", ".rchit" => "closestHit", ".rahit" => "anyHit", ".rcall" => "callable",
+        ".rmiss" => "miss", ".rint" => "intersect", _ => null
+    };
 
     private static void RejectDuplicates(IEnumerable<ShaderVariant> variants, string catalogPath)
     {

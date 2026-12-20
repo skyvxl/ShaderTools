@@ -65,6 +65,10 @@ public sealed class BranchPlan
             return new BranchPlan("Select a variant for the shader that includes this header, then inspect the branch again.");
         }
         if (!string.Equals(active?.FilePath, root, StringComparison.OrdinalIgnoreCase)) { active = null; }
+        if (active?.Sources != null)
+        {
+            return new BranchPlan("Use Shader Explorer to check shader program recipes.");
+        }
 
         var defines = active?.Defines.ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal)
             ?? new Dictionary<string, string>(StringComparer.Ordinal);
@@ -106,7 +110,7 @@ public sealed class BranchPlan
 
         string entryPoint = active?.EntryPoint ?? "main";
         var saved = catalog.FirstOrDefault(candidate =>
-            string.Equals(candidate.FilePath, root, StringComparison.OrdinalIgnoreCase) && candidate.EntryPoint == entryPoint &&
+            candidate.Sources == null && string.Equals(candidate.FilePath, root, StringComparison.OrdinalIgnoreCase) && candidate.EntryPoint == entryPoint &&
             candidate.Defines.Count == defines.Count && candidate.Defines.All(p => defines.TryGetValue(p.Key, out var v) && v == p.Value) &&
             SameContext(candidate, active, context));
         if (saved != null) { return new BranchPlan(null, preview, saved); }
@@ -127,13 +131,7 @@ public sealed class BranchPlan
         // In automatic mode, a saved stage must agree with the file and introduce no new stage macros.
         if (candidate.Stage != null)
         {
-            string? inferred = Path.GetExtension(candidate.FilePath).ToLowerInvariant() switch
-            {
-                ".frag" => "fragment", ".vert" => "vertex", ".comp" => "compute", ".geom" => "geometry",
-                ".tesc" => "tesselationControl", ".tese" => "tesselationEvaluation", ".task" => "task", ".mesh" => "mesh",
-                ".rgen" => "rayGeneration", ".rchit" => "closestHit", ".rahit" => "anyHit", ".rcall" => "callable",
-                ".rmiss" => "miss", ".rint" => "intersect", _ => null
-            };
+            string? inferred = VariantCatalog.InferStage(candidate.FilePath);
             if (candidate.Stage != inferred || context["stageDefine"]?[candidate.Stage]?.HasValues == true) { return false; }
         }
         if (candidate.Includes.Count == 0) { return true; }

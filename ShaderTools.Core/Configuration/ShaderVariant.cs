@@ -18,7 +18,8 @@ public sealed class ShaderVariant
         IReadOnlyDictionary<string, string> defines,
         IReadOnlyList<string> includes,
         string shadingLanguage,
-        bool canExport)
+        bool canExport,
+        ShaderProgramSources? sources = null)
     {
         Name = name;
         FilePath = filePath;
@@ -27,7 +28,8 @@ public sealed class ShaderVariant
         Defines = defines;
         Includes = includes;
         _shadingLanguage = shadingLanguage;
-        CanExport = canExport;
+        Sources = sources;
+        CanExport = canExport && sources == null;
     }
 
     public string Name { get; }
@@ -42,10 +44,16 @@ public sealed class ShaderVariant
 
     public IReadOnlyList<string> Includes { get; }
 
+    public ShaderProgramSources? Sources { get; }
+
     public bool CanExport { get; }
 
     public JObject ToCatalogEntry(string name, string catalogPath, string? baseDirectory = null)
     {
+        if (Sources != null)
+        {
+            throw new InvalidOperationException("Shader program recipes cannot be exported. Edit their source catalog directly.");
+        }
         if (!CanExport)
         {
             throw new InvalidOperationException("This variant uses environment variables. Export would write their resolved values to disk.");
@@ -85,6 +93,12 @@ public sealed class ShaderVariant
             ["includes"] = new JArray(Includes),
         };
     }
+
+    public JObject ToProgramCheck() => new JObject
+    {
+        ["variant"] = ToProtocol(),
+        ["sources"] = Sources?.ToJson() ?? new JArray(FilePath),
+    };
 
     private JObject SerializeDefines()
     {

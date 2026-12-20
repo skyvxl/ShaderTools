@@ -8,6 +8,8 @@
     "type": "object",
     "additionalProperties": false,
     "required": ["name", "file", "entryPoint"],
+    "if": { "required": ["sources"] },
+    "then": { "properties": { "entryPoint": { "const": "main" } } },
     "properties": {
       "name": {
         "type": "string",
@@ -38,10 +40,40 @@
         "description": "Additional include directories, resolved from the workspace root.",
         "items": { "type": "string" },
         "default": []
+      },
+      "sources": {
+        "type": "array",
+        "description": "Ordered sources for checking a GLSL program. Include the shader file listed in file. Source paths are relative to the catalog directory. Set stage explicitly if the shader filename does not specify it.",
+        "minItems": 1,
+        "maxItems": 256,
+        "items": { "$ref": "#/$defs/source" }
       }
     }
   },
   "$defs": {
+    "source": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string", "minLength": 1, "description": "Generated source text to insert at this position." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": { "type": "string", "minLength": 1 },
+            "fromLine": { "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 1 },
+            "toLine": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Last line to include. Omit to use the end of the file." }
+          }
+        }
+      ]
+    },
     "stage": {
       "type": ["string", "null"],
       "description": "Shader stage. Use auto or null to let the language server infer it from the filename.",
