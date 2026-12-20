@@ -82,6 +82,50 @@ public sealed class ShaderProgramProjectionTests
     }
 
     [Fact]
+    public void RecoversWrappedNamesBeforeOptionalParametersAtUtf8Offsets()
+    {
+        const string header = "#define TEX(x) sampler2D x\n" +
+            "vec4 blend(vec2 uv, TEX(color), TEX(weight)\n#if REPROJECT\n, TEX(velocity)\n#endif\n){}\n";
+        const string call = "/*🌊*/ blend(p, a, b, c);";
+        var program = ShaderProgramSources.Parse(new JArray(Header, Entry), Root, Entry)
+            .Compose(path => path == Header ? header : call);
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        JObject At(string expression, string label)
+        {
+            int offset = call.IndexOf(expression, StringComparison.Ordinal);
+            var hint = Hint(6, System.Text.Encoding.UTF8.GetByteCount(call[..offset]));
+            hint["kind"] = 2;
+            hint["label"] = label;
+            return hint;
+        }
+        var reply = new JObject { ["result"] = new JArray(
+            At("p,", "uv:"), At("a,", "(color):"), At("b,", "REPROJECT:"), At("c)", "(velocity):")) };
+        var hints = projection.RestoreReply(HintRequest(0, 1), reply)["result"]!;
+        Assert.Equal(new[] { "uv:", "color:", "weight:", "(velocity):" }, hints.Select(h => (string?)h["label"]));
+        Assert.All(hints, h => Assert.Equal(0, (int?)h.SelectToken("position.line")));
+    }
+
+    [Theory]
+    [InlineData("#define TEX(x) sampler2D other", "(color):")]
+    [InlineData("#define TEX(x) sampler2D x\nvoid f(float v) {}", "(color):")]
+    [InlineData("#define TEX(x) sampler2D x\n#undef TEX", "(color):")]
+    [InlineData("#define TEX(x) sampler2D x", "(other):")]
+    [InlineData("#define TEX(x) sampler2D x", "Authoritative:")]
+    public void LeavesAmbiguousOrUnrelatedParameterNamesAlone(string prefix, string label)
+    {
+        string header = prefix + "\nvoid f(TEX(color)) {}\nvoid incomplete(float x, ) {}\n";
+        var program = ShaderProgramSources.Parse(new JArray(Header, Entry), Root, Entry)
+            .Compose(path => path == Header ? header : "f(x, );");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        var hint = Hint(header.Count(c => c == '\n'), 2);
+        hint["kind"] = 2;
+        hint["label"] = label;
+        var reply = new JObject { ["result"] = new JArray(hint) };
+        var hints = projection.RestoreReply(HintRequest(0, 1), reply)["result"]!;
+        Assert.Equal(label, (string?)Assert.Single(hints)["label"]);
+    }
+
+    [Fact]
     public void PreferenceOnlyResolvesOverlapsCoveredByThatPart()
     {
         // The three copies of source line 2 are at program lines 2, 4 and 6.

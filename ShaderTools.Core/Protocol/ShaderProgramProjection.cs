@@ -123,6 +123,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
             (line, column).CompareTo(start) < 0 || (line, column).CompareTo(end) >= 0 ||
             !program.TryProjectForEditor(file, line, out int selected) || selected != anchor) { return false; }
         hint["position"]!["line"] = line;
+        ShaderMacroParameters.RestoreHint(program.Text, hint, anchor, column);
         if (hint["textEdits"] is JArray edits)
         {
             foreach (var edit in edits)
@@ -223,6 +224,19 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         if (token?.Type != JTokenType.String) { return; }
         string original = (string)token!;
         string text = original;
+        if (program.Text.Length <= NestedSignatureHelp.MaxSourceLength && text.StartsWith("```glsl\n", StringComparison.Ordinal))
+        {
+            int end = text.IndexOf("\n```", 8, StringComparison.Ordinal);
+            if (end > 8 && end <= 4096)
+            {
+                string label = text.Substring(8, end - 8);
+                if (label.IndexOf('(') != label.LastIndexOf('(') &&
+                    NestedSignatureHelp.ReadDeclaration(label, program.Text)?["label"]?.Value<string>() is string corrected)
+                {
+                    text = text.Substring(0, 8) + corrected + text.Substring(end);
+                }
+            }
+        }
         const string prefix = "Defined in this file, line ";
         if (text.IndexOf(prefix, StringComparison.Ordinal) >= 0)
         {

@@ -18,7 +18,16 @@ public static class NestedSignatureHelp
         Func<JObject, Task<JObject>> send, string? program = null)
     {
         long generation = documents.DocumentGeneration;
-        Task<JObject> primary = send(request);
+        Task<JObject> primary = RequestSignatureAsync();
+        async Task<JObject> RequestSignatureAsync()
+        {
+            var response = await send(request).ConfigureAwait(false);
+            if (program != null && documents.DocumentGeneration == generation && response["error"] == null)
+            {
+                ShaderMacroParameters.RestoreSignature(program, response);
+            }
+            return response;
+        }
         if (request.SelectToken("params.textDocument.uri")?.Value<string>() is not string uri ||
             (program ?? documents.GetOpenText(uri)) is not string text || text.Length > MaxSourceLength ||
             (int?)request.SelectToken("params.position.line") is not int line || line < 0 ||
@@ -77,23 +86,43 @@ public static class NestedSignatureHelp
         int end = content.IndexOf("```", 8, StringComparison.Ordinal);
         if (end < 0 || end > 4096) { return original; }
 
-        // Only a single, plain declaration is unambiguous. Ignore prose and overload lists.
         string label = content.Substring(8, end - 8).Trim().TrimEnd(';');
-        var declaration = Regex.Match(label, @"^(?:\w+[ \t]+)+" + name + @"(?<args>[^()\r\n]*)\)$");
-        if (!declaration.Success) { return original; }
-        string args = declaration.Groups["args"].Value.Trim();
-        string[] parameters = args is "" or "void" ? Array.Empty<string>() : args.Split(',');
-        if (call.Parameter >= parameters.Length) { return original; }
-        var signature = new JObject
-        {
-            ["label"] = label,
-            ["parameters"] = new JArray(parameters.Select(p => new JObject { ["label"] = p.Trim() }))
-        };
+        var signature = ReadDeclaration(label, program, call.Name);
+        if (signature?["parameters"] is not JArray args || call.Parameter >= args.Count) { return original; }
         original["result"] = new JObject
         {
             ["signatures"] = new JArray(signature), ["activeSignature"] = 0, ["activeParameter"] = call.Parameter
         };
         return original;
+    }
+
+    // Only a single declaration is unambiguous. Ignore prose and overload lists.
+    internal static JObject? ReadDeclaration(string label, string? program, string? expectedName = null)
+    {
+        var declaration = Regex.Match(label, @"^(?:\w+[ \t]+)+(?<name>\w+)\s*\((?<args>[^\r\n]*)\)$");
+        string function = declaration.Groups["name"].Value;
+        if (!declaration.Success || (expectedName != null && function != expectedName)) { return null; }
+        string args = declaration.Groups["args"].Value.Trim();
+        string[] parameters = args is "" or "void" ? Array.Empty<string>() : args.Split(',');
+        var parameterLabels = new JArray();
+        bool changed = false;
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            string value = parameters[i].Trim();
+            if (value.Contains("(") || value.Contains(")"))
+            {
+                if (program == null || !ShaderMacroParameters.TryRestoreField(program, function, i,
+                    value, out parameters[i], out string parameterName)) { return null; }
+                value = parameterName;
+                changed = true;
+            }
+            parameterLabels.Add(new JObject { ["label"] = value });
+        }
+        if (changed)
+        {
+            label = label.Substring(0, declaration.Groups["args"].Index) + string.Join(", ", parameters.Select(p => p.Trim())) + ")";
+        }
+        return new JObject { ["label"] = label, ["parameters"] = parameterLabels };
     }
 
     private static async Task<JObject?> TryHoverAsync(Func<JObject, Task<JObject>> send, JObject hover)

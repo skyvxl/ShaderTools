@@ -36,7 +36,7 @@ internal sealed class ShaderCallSyntax
     internal readonly Dictionary<string, List<string[]>> Signatures = new Dictionary<string, List<string[]>>(StringComparer.Ordinal);
     private readonly List<int> lineStarts = [0];
 
-    internal ShaderCallSyntax(string text)
+    internal ShaderCallSyntax(string text, Action<Call>? onDeclaration = null)
     {
         for (int p = 0; p < text.Length; p++)
         {
@@ -90,6 +90,7 @@ internal sealed class ShaderCallSyntax
                 if (call.Closed)
                 {
                     Signatures[call.Name].Add(ParameterNames(call, tokens[nameIndex - 1].Text == "fn"));
+                    onDeclaration?.Invoke(call);
                 }
             }
             else

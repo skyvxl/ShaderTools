@@ -144,6 +144,28 @@ public class NestedSignatureHelpTests
     }
 
     [Fact]
+    public async Task SignatureUsesTheSameWrappedNamesAsInlayHints()
+    {
+        const string source = "#define TEX(x) sampler2D x\n" +
+            "vec4 blend(TEX(color), TEX(weight)\n#if REPROJECT\n, TEX(velocity)\n#endif\n) {}\nblend(a, b);";
+        var request = Request(9);
+        request["params"]!["position"]!["line"] = 6;
+        const string stock = "{result:{activeParameter:1, signatures:[{" +
+            "label:'vec4 blend(TEX (color), TEX(weight) REPROJECT)'," +
+            "parameters:[{label:'(color)'},{label:'REPROJECT'}]}]}}";
+        var result = await NestedSignatureHelp.RequestAsync(request, Open(source),
+            _ => Task.FromResult(JObject.Parse(stock)), source);
+        Assert.Equal("vec4 blend(TEX(color), TEX(weight))", (string?)result.SelectToken("result.signatures[0].label"));
+        Assert.Equal("color", (string?)result.SelectToken("result.signatures[0].parameters[0].label"));
+        Assert.Equal("weight", (string?)result.SelectToken("result.signatures[0].parameters[1].label"));
+        Assert.Equal(1, (int?)result.SelectToken("result.activeParameter"));
+        var unrelated = source.Replace("sampler2D x", "sampler2D other");
+        var unchanged = await NestedSignatureHelp.RequestAsync(request, Open(unrelated),
+            _ => Task.FromResult(JObject.Parse(stock)), unrelated);
+        Assert.True(JToken.DeepEquals(JObject.Parse(stock), unchanged));
+    }
+
+    [Fact]
     public async Task KeepsCorrectOverloadsEvenWhenHoverFails()
     {
         const string text = "vec4(max(";

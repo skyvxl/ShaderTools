@@ -879,6 +879,48 @@ async function main() {
     }
   });
 
+  await runTest("composed GLSL keeps texture names before conditional parameters", async () => {
+    if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
+    const file = path.join(shaderDirectory, "wrapped parameters.frag");
+    const header = [
+      "#version 460 core",
+      "#define RESOURCE(t) sampler2D t",
+      "#define USE_HISTORY 0",
+      "vec4 combine(RESOURCE(colorTex), RESOURCE(blendTex)",
+      "#if USE_HISTORY",
+      ", RESOURCE(previousTex)",
+      "#endif",
+      ") { return texture(colorTex, vec2(0)) + texture(blendTex, vec2(0)); }",
+    ].join("\n");
+    const text = "layout(binding=0) uniform sampler2D imageA;\nlayout(binding=1) uniform sampler2D imageB;\n" +
+      "layout(location=0) out vec4 result;\nvoid main() { /* 🌊 */ result = combine(imageA, imageB); }\n";
+    writeFileSync(file, text);
+    openDocument(file, "shader-tools-glsl", 1, text);
+    try {
+      const textDocument = { uri: uriFor(file) };
+      activeVariant = { url: textDocument.uri, shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant, sources: [{ text: header }, file] });
+      const hints = await connection.request("textDocument/inlayHint", {
+        textDocument, range: { start: { line: 0, character: 0 }, end: { line: 4, character: 0 } },
+      });
+      const position = positionAt(text, "imageB)");
+      const at = p => hints.find(h => h.position.line === p.line && h.position.character === p.character)?.label;
+      assert.equal(at(positionAt(text, "imageA,")), "colorTex:");
+      assert.equal(at(position), "blendTex:");
+      const hover = await connection.request("textDocument/hover", { textDocument, position: positionAt(text, "combine(", 1) });
+      assert.match(hover.contents.value, /combine\(RESOURCE\(colorTex\), RESOURCE\(blendTex\)\)/);
+      const help = await connection.request("textDocument/signatureHelp", {
+        textDocument, position, context: { triggerKind: 1, isRetrigger: false },
+      });
+      assert.deepEqual(help.signatures[0].parameters.map(p => p.label), ["colorTex", "blendTex"]);
+      assert.equal(help.activeParameter, 1);
+    } finally {
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(file);
+    }
+  });
+
   await runTest("parameter hints update call sites after signature edits and survive unfinished code", async () => {
     const hintsPath = path.join(shaderDirectory, "parameter hints.frag.glsl");
     const original = [
