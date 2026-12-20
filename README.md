@@ -67,6 +67,8 @@ If your engine prepends a header, set `glsl.preamble` or `hlsl.preamble` to its 
 
 In **Shader Explorer > Variants**, choose **Refresh** after editing the catalog, **Activate** to select a variant or **Automatic** to clear it. **Load…** also accepts shader-validator databases.
 
+If you load a catalog with a name other than `.shader-variants.json`, `file` and `includes` resolve from the workspace root. Paths inside `sources` always resolve from the catalog folder.
+
 ### GLSL programs built from several files
 
 Try [SharedLighting](examples/SharedLighting) to see two active programs use the same file with different defines.
