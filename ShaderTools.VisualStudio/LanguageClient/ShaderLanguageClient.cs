@@ -15,6 +15,7 @@ using System.Collections.Generic;
 using System.ComponentModel.Composition;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,7 +51,8 @@ namespace ShaderTools.VisualStudio.LanguageClient
         public string Name => "Shader Tools";
         public IEnumerable<string> ConfigurationSections => Array.Empty<string>();
         public object InitializationOptions => null;
-        public IEnumerable<string> FilesToWatch => new[] { "**/*.glsl", "**/*.hlsli", "**/*.hlsl", "**/*.frag", "**/*.vert" };
+        public IEnumerable<string> FilesToWatch => ShaderContentTypes.GlslAndHlslExtensions
+            .Concat(new[] { ".wgsl" }).Select(extension => "**/*" + extension);
         public bool ShowNotificationOnInitializeFailed => true;
         public event AsyncEventHandler<EventArgs> StartAsync;
         public event AsyncEventHandler<EventArgs> StopAsync;
@@ -311,9 +313,46 @@ namespace ShaderTools.VisualStudio.LanguageClient
             return SetVariantCoreAsync(new VariantSelection(variant), Interlocked.Increment(ref variantIntentVersion), token);
         }
 
-        private Task NotifyVariantAsync(ShaderVariant variant) =>
-            NotifyAsync("textDocument/didChangeShaderVariant",
-                new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() });
+        private Task NotifyVariantAsync(ShaderVariant variant)
+        {
+            var parameters = new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() };
+            if (variant?.Sources != null) { parameters["sources"] = variant.Sources.ToJson(); }
+            return NotifyAsync("textDocument/didChangeShaderVariant", parameters);
+        }
+
+        private static string ActivationFile(ShaderVariant variant) =>
+            variant.Sources != null && ShaderContentTypes.ForPath(variant.FilePath) == null
+                ? variant.Sources.Files.FirstOrDefault(file => ShaderContentTypes.ForPath(file) == ShaderContentTypes.Glsl)
+                    ?? throw new InvalidOperationException("The selected program needs a source file recognized by the GLSL editor.")
+                : variant.FilePath;
+
+        // The Explorer can be opened before VS starts the language client for its first shader.
+        internal static async Task<ShaderLanguageClient> StartForVariantAsync(ShaderVariant variant, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Instance?.IsReady == true) { return Instance; }
+            var started = new TaskCompletionSource<ShaderLanguageClient>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnReady(object sender, EventArgs args)
+            {
+                if (Instance?.IsReady == true) { started.TrySetResult(Instance); }
+            }
+            ReadyChanged += OnReady;
+            try
+            {
+                if (Instance?.IsReady != true) { await WorkspaceContext.OpenFileAsync(ActivationFile(variant)); }
+                if (Instance?.IsReady == true) { return Instance; }
+                if (await Task.WhenAny(started.Task, Task.Delay(15000, token)) != started.Task)
+                {
+                    token.ThrowIfCancellationRequested();
+                    throw new TimeoutException("The shader language server did not start. Check the Shader Tools output.");
+                }
+                return await started.Task;
+            }
+            finally { ReadyChanged -= OnReady; }
+        }
+
+        private bool HasOpenSource(ShaderProgramSources sources) => sources.Files.Any(file =>
+            documents.TryGetValue(new Uri(file).AbsoluteUri, out var document) && document.Task.Status == System.Threading.Tasks.TaskStatus.RanToCompletion);
 
         internal async Task ApplyBranchAsync(VariantSelection expected, BranchPlan plan,
             Func<CancellationToken, Task<bool>> isInactive, CancellationToken token)
@@ -356,9 +395,11 @@ namespace ShaderTools.VisualStudio.LanguageClient
                     return;
                 }
 
-                if (variant != null)
+                // A shared part is a valid editing surface even while the entry file is closed.
+                // A restart will replay the open buffers after restoring the selected program.
+                if (variant != null && (variant.Sources == null || (selection != Selection && !HasOpenSource(variant.Sources))))
                 {
-                    await EnsureDocumentAsync(variant.FilePath, token);
+                    await EnsureDocumentAsync(ActivationFile(variant), token);
                 }
 
                 if (intent != Interlocked.Read(ref variantIntentVersion))

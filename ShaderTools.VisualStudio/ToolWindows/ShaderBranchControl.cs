@@ -74,7 +74,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             var selection = ShaderLanguageClient.Instance?.Selection;
             var variant = selection?.Active;
             current.Text = variant == null ? "Automatic shader context" :
-                (selection.IsTemporary ? "Temporary · " : "Active · ") + variant.Name + Environment.NewLine +
+                (selection.IsTemporary ? "Temporary · " : variant.Sources == null ? "Active · " : "Active program · ") + variant.Name + Environment.NewLine +
                 (selection.IsTemporary ? "" : Path.GetFileName(variant.FilePath) + " · ") + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
             current.ToolTip = variant?.FilePath;
             restore.Visibility = selection?.Previous == null ? Visibility.Collapsed : Visibility.Visible;
@@ -87,7 +87,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             }
             inspect.IsEnabled = restore.IsEnabled = pending == null;
             save.IsEnabled = pending == null && variant?.CanExport == true;
-            save.ToolTip = variant?.CanExport == false
+            save.ToolTip = variant?.Sources != null ? "Edit the program in its original catalog." : variant?.CanExport == false
                 ? "Export would write resolved environment variables to disk."
                 : "Save this variant in a new JSON catalog.";
             cancel.Visibility = pending == null ? Visibility.Collapsed : Visibility.Visible;

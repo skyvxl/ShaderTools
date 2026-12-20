@@ -9,6 +9,7 @@ using ShaderTools.Core.Configuration;
 using ShaderTools.Core.Preprocessing;
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -68,6 +69,10 @@ namespace ShaderTools.VisualStudio.LanguageClient
         internal static async Task<BranchInspection> InspectAsync(ShaderLanguageClient client, string catalog, CancellationToken token)
         {
             var inspection = await CaptureAsync(client, token);
+            if (inspection.selection.Active?.Sources?.Files.Contains(inspection.file, StringComparer.OrdinalIgnoreCase) == true)
+            {
+                throw new InvalidOperationException("Choose Automatic under Variants before changing a branch in a program source.");
+            }
             if (!inspection.snapshot.TryGetTarget(out var snapshot))
             {
                 throw new InvalidOperationException("The document changed. Inspect the branch again.");

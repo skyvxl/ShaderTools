@@ -40,6 +40,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private bool disposed;
         private bool attached;
         private long refreshVersion;
+        private long activationVersion;
 
         public ShaderToolsControl()
         {
@@ -93,8 +94,8 @@ namespace ShaderTools.VisualStudio.ToolWindows
                     (selected.Includes.Count == 0 ? "" : Environment.NewLine + string.Join(Environment.NewLine, selected.Includes));
                 InvalidateProgramCheck();
             };
-            variants.MouseDoubleClick += (_, __) => Run(InvokeSelectedVariantAsync);
-            variants.KeyDown += (_, e) => { if (e.Key == Key.Enter) { Run(InvokeSelectedVariantAsync); e.Handled = true; } };
+            variants.MouseDoubleClick += (_, __) => Run(ActivateSelectedAsync);
+            variants.KeyDown += (_, e) => { if (e.Key == Key.Enter) { Run(ActivateSelectedAsync); e.Handled = true; } };
             programDiagnostics.MouseDoubleClick += (_, __) => Run(NavigateProgramDiagnosticAsync);
             programDiagnostics.KeyDown += (_, e) => { if (e.Key == Key.Enter) { Run(NavigateProgramDiagnosticAsync); e.Handled = true; } };
             symbols.MouseDoubleClick += (_, __) => Run(NavigateSymbolAsync);
@@ -119,12 +120,12 @@ namespace ShaderTools.VisualStudio.ToolWindows
         {
             DockPanel panel = new DockPanel();
             WrapPanel tools = new WrapPanel { Margin = new Thickness(8, 8, 8, 0) };
-            activateButton = Button("Activate", "Use the selected entry point, stage and macros", ActivateSelectedAsync);
+            activateButton = Button("Activate", "Use the selected variant for editing", ActivateSelectedAsync);
             checkProgramButton = Button("Check program", "Check GLSL with the selected sources and defines without changing the active variant", CheckSelectedProgramAsync);
             checkProgramButton.IsEnabled = false;
             _=tools.Children.Add(activateButton);
             _=tools.Children.Add(checkProgramButton);
-            _=tools.Children.Add(Button("Automatic", "Clear the pinned variant context", ClearVariantAsync));
+            _=tools.Children.Add(Button("Automatic", "Stop using the selected variant or program and analyze files individually", ClearVariantAsync));
             _=tools.Children.Add(Button("Refresh", "Reload the variant database", () => ReloadVariantsAsync(true)));
             _=tools.Children.Add(Button("Edit…", "Create or edit project variants", () => ShaderCommands.EditProjectFileAsync(true)));
             _=tools.Children.Add(Button("Load…", "Load a Shader Tools or shader-validator variant database", LoadCatalogAsync));
@@ -190,11 +191,12 @@ namespace ShaderTools.VisualStudio.ToolWindows
             ShaderLanguageClient.ReadyChanged -= OnStateChanged;
             attached = false;
             Interlocked.Increment(ref refreshVersion);
+            activationVersion++;
             InvalidateProgramCheck();
         }
         private void OnStateChanged(object sender, EventArgs e)
         {
-            if (ShaderLanguageClient.Instance?.IsReady != true) { InvalidateProgramCheck(); }
+            InvalidateProgramCheck();
             UpdateStatus();
             if (ShaderLanguageClient.Instance?.IsReady == true &&
                 !string.Equals(catalogRoot, ShaderLanguageClient.Instance.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
@@ -209,8 +211,11 @@ namespace ShaderTools.VisualStudio.ToolWindows
             ShaderVariant variant = activated;
             branch.UpdateSelection();
             active.Text = variant == null ? "Automatic shader context" :
+                variant.Sources != null ? "Active program · " + variant.Name + " · " + variant.Stage + " · " +
+                    variant.Sources.Files.Count + (variant.Sources.Files.Count == 1 ? " file" : " files") :
                 (ShaderLanguageClient.Instance.Selection.IsTemporary ? "Temporary: " : "Active: ") +
-                variant.Name + " · " + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
+                    variant.Name + " · " + variant.EntryPoint + " · " + (variant.Stage ?? "auto");
+            active.ToolTip = variant?.Sources == null ? variant?.FilePath : string.Join(Environment.NewLine, variant.Sources.Files);
             UpdateProgramButtons();
         }
 
@@ -220,9 +225,16 @@ namespace ShaderTools.VisualStudio.ToolWindows
             long version = Interlocked.Increment(ref refreshVersion);
             InvalidateProgramCheck();
             string root = await WorkspaceContext.GetRootAsync();
+            if (string.IsNullOrEmpty(root) && catalogPath != null) { root = Path.GetDirectoryName(catalogPath); }
             if (string.IsNullOrEmpty(root)) { notice.Text = "Open a solution, folder or shader to load its variants."; return; }
             string activeFile = await WorkspaceContext.GetActiveFileAsync();
-            string path = catalogPath ?? VariantCatalog.FindProjectCatalog(root, ShaderContentTypes.ForPath(activeFile ?? "") == null ? null : activeFile);
+            // A shared part may sit outside the entry shader's nested project.
+            if (selection?.Active?.Sources != null && (ShaderContentTypes.ForPath(activeFile) == null ||
+                selection.Active.Sources.Files.Contains(activeFile, StringComparer.OrdinalIgnoreCase)))
+            {
+                activeFile = selection.Active.FilePath;
+            }
+            string path = catalogPath ?? VariantCatalog.FindProjectCatalog(root, ShaderContentTypes.ForPath(activeFile) == null ? null : activeFile);
             string project = BranchInspection.CatalogDirectory(path, root);
             System.Collections.Generic.IReadOnlyList<ShaderVariant> entries = await Task.Run(() => VariantCatalog.Load(path, project), lifetime.Token);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(lifetime.Token);
@@ -252,7 +264,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             if (updateActive && selection?.Active != null && selection.Previous == null &&
                 selection == ShaderLanguageClient.Instance?.Selection)
             {
-                ShaderVariant updated = entries.FirstOrDefault(v => v.Sources == null &&
+                ShaderVariant updated = entries.FirstOrDefault(v =>
                     v.FilePath.Equals(selection.Active.FilePath, StringComparison.OrdinalIgnoreCase) && v.Name == selection.Active.Name);
                 if (updated != null)
                 {
@@ -282,19 +294,22 @@ namespace ShaderTools.VisualStudio.ToolWindows
             return selected == null ? Task.CompletedTask : ActivateAsync(selected);
         }
 
-        private Task InvokeSelectedVariantAsync() => selected?.Sources == null ? ActivateSelectedAsync() : CheckSelectedProgramAsync();
-
         private async Task ActivateAsync(ShaderVariant variant)
         {
-            if (variant.Sources != null) { return; }
-            ShaderLanguageClient client = ShaderCommands.Client();
-            await client.SetVariantAsync(variant, lifetime.Token);
-            UpdateStatus();
+            long intent = ++activationVersion;
+            InvalidateProgramCheck();
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, BackgroundWork.Token);
+            ShaderLanguageClient client = await ShaderLanguageClient.StartForVariantAsync(variant, cancellation.Token);
+            if (intent != activationVersion || !attached || disposed) { return; }
+            await client.SetVariantAsync(variant, cancellation.Token);
+            if (intent == activationVersion && attached && !disposed) { UpdateStatus(); }
         }
 
         private void UpdateProgramButtons()
         {
-            activateButton.IsEnabled = selected != null && selected.Sources == null;
+            activateButton.IsEnabled = selected != null;
+            activateButton.ToolTip = selected?.Sources == null ? "Use the selected entry point, stage and macros" :
+                "Use the assembled program for diagnostics, IntelliSense and navigation in its source files";
             checkProgramButton.IsEnabled = programCheck == null && ShaderLanguageClient.Instance?.IsReady == true && selected?.CanCheckProgram == true;
         }
 
@@ -393,6 +408,8 @@ namespace ShaderTools.VisualStudio.ToolWindows
                 ? WorkspaceContext.OpenFileAsync(location.Item1, location.Item2) : Task.CompletedTask;
         private async Task ClearVariantAsync()
         {
+            activationVersion++;
+            InvalidateProgramCheck();
             if (ShaderLanguageClient.Instance != null)
             {
                 await ShaderLanguageClient.Instance.SetVariantAsync(null, lifetime.Token);

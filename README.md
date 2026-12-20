@@ -88,7 +88,9 @@ If your engine joins files before compiling, list them in order in `.shader-vari
 
 Each part starts on a new line. `fromLine` and `toLine` count from 1 and include both ends. For a plain `.glsl` file, set `stage` explicitly.
 
-Open a shader, select the entry under **Variants** and choose **Check program**. The check uses unsaved edits and leaves the active variant unchanged. Double-click a diagnostic to open its source when a file and line are available. You can also check a single GLSL variant with `main` this way.
+In **Shader Explorer > Variants**, select the program and choose **Activate**. Diagnostics, completions, hover and Go to Definition now use the assembled shader. When two programs share a file, the selected program determines which defines apply. Choose **Automatic** to return to standalone editing.
+
+**Check program** runs a single check without changing the active program. Double-click a diagnostic to open its source. Both modes use unsaved edits in open shader buffers. Save changes to files that Visual Studio opens as plain text before checking.
 
 ### Try an inactive branch
 
