@@ -20,6 +20,11 @@ internal static class FormattingEdits
             throw new InvalidOperationException("Open a shader before formatting it.");
         }
 
+        if (file.LocalPath.EndsWith(".wgsl", StringComparison.OrdinalIgnoreCase))
+        {
+            return new LocalShaderResult(new JArray());
+        }
+
         int? start = null, length = null;
         if ((string?)request["method"] == "textDocument/rangeFormatting")
         {

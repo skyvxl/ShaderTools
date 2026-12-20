@@ -1958,6 +1958,23 @@ async function main() {
     assert.ok(ranges.some((range) => range.startLine < range.endLine), "folding ranges did not span multiple lines");
   });
 
+  await runTest("WGSL formatting leaves the document and selection untouched", async () => {
+    if (options.serverOnly) throw new SkipTest("local formatting runs in the Bridge");
+    const file = path.join(shaderDirectory, "compute.wgsl");
+    const text = "@compute @workgroup_size(1) fn main(){let x=1u;}\n";
+    writeFileSync(file, text);
+    openDocument(file, "shader-tools-wgsl", 1, text);
+    try {
+      const request = { textDocument: { uri: uriFor(file) }, options: { insertSpaces: true, tabSize: 4 } };
+      assert.deepEqual(await connection.request("textDocument/formatting", request), []);
+      assert.deepEqual(await connection.request("textDocument/rangeFormatting", {
+        ...request, range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+      }), []);
+    } finally {
+      closeDocument(file);
+    }
+  });
+
   await runTest("formatting uses clang-format when available", async () => {
     if (!clangFormatDirectory) {
       throw new SkipTest("clang-format was not found in PATH or a known Visual Studio LLVM directory");
