@@ -1283,7 +1283,10 @@ async function main() {
     const source = "#version 460 core\n#ifdef GL_SPIRV\n#error unexpected SPIR-V\n#endif\n#if BAND_COUNT != 8\n#error wrong band count\n#endif\nvoid main() {}\n";
     writeFileSync(stage, source);
     const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: { BAND_COUNT: "8" }, includes: [] };
-    const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant, sources: [stage] });
+    const encoded = variant.url.replace(/^file:\/\/\/([A-Za-z]):/, "file:///$1%3A");
+    const { diagnostics } = await connection.request("shaderTools/checkProgram", {
+      variant: { ...variant, url: encoded }, sources: [stage],
+    });
     assert.ok(!diagnostics.some(d => d.severity === 1), JSON.stringify(diagnostics));
     openDocument(stage, "shader-tools-glsl", 1, source);
     try {

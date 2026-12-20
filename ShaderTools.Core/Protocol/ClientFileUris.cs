@@ -39,6 +39,7 @@ internal sealed class ClientFileUris
         Normalize(parameters["rootUri"]);
         Normalize(parameters.SelectToken("textDocument.uri"));
         Normalize(parameters.SelectToken("shaderVariant.url"));
+        Normalize(parameters.SelectToken("variant.url"));
         if (parameters["otherPrograms"] is JArray programs)
         {
             foreach (var program in programs.OfType<JObject>()) { Normalize(program.SelectToken("shaderVariant.url")); }
