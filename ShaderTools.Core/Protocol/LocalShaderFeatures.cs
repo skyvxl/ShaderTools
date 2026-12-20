@@ -85,6 +85,9 @@ public sealed class LocalShaderFeatures
             return;
         }
 
+        // VS lists both pushed and pulled diagnostics when both are advertised. Commands
+        // can still request a fresh report explicitly without subscribing the editor.
+        capabilities.Remove("diagnosticProvider");
         capabilities["codeActionProvider"] = new JObject { ["codeActionKinds"] = new JArray("quickfix") };
         JArray commands = capabilities.SelectToken("executeCommandProvider.commands") as JArray ?? [];
         if (!commands.Values<string>().Contains(OpenConfigurationCommand))

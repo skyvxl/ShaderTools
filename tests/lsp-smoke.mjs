@@ -736,6 +736,7 @@ async function main() {
     });
     const capabilities = result?.capabilities ?? {};
     initializeCapabilities = capabilities;
+    assert.equal(capabilities.diagnosticProvider, undefined, "VS must receive diagnostics through a single channel");
     assert.ok(capabilities.textDocumentSync, "incremental synchronization was not advertised");
     assert.ok(capabilities.completionProvider, "completion was not advertised");
     assert.ok(capabilities.hoverProvider, "hover was not advertised");
