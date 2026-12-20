@@ -162,14 +162,14 @@ internal sealed class LiveShaderProgram : IDisposable
         }
     }
 
-    private async Task<(ShaderProgramDiagnostics Mapped, JArray? Items)> ReportAsync(Revision revision)
+    private async Task<(ShaderProgramDiagnostics Mapped, JArray? Items)> ReportAsync(Revision revision, IReadOnlyList<ShaderDocumentSnapshot> snapshots)
     {
         try
         {
             var text = await revision.Text.Value.ConfigureAwait(false);
             EnsureCurrent(revision);
-            var (report, physical) = await session.ReportAsync(text, lifetime.Token).ConfigureAwait(false);
-            return (new ShaderProgramDiagnostics(Entry.LocalPath, text, report, physical), report["items"] as JArray);
+            var (report, locations) = await session.ReportAsync(text, snapshots, lifetime.Token).ConfigureAwait(false);
+            return (new ShaderProgramDiagnostics(Entry.LocalPath, text, report, locations), report["items"] as JArray);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -221,7 +221,7 @@ internal sealed class LiveShaderProgram : IDisposable
         {
             Versions = snapshots.ToDictionary(snapshot => snapshot.Uri, snapshot => snapshot.Version, StringComparer.OrdinalIgnoreCase);
             Text = new Lazy<Task<ShaderProgramText>>(() => Task.Run(() => owner.PrepareAsync(this, snapshots)));
-            Diagnostics = new(() => owner.ReportAsync(this));
+            Diagnostics = new(() => owner.ReportAsync(this, snapshots));
             ForwardFunctions = new(() => owner.IndexFunctionsAsync(this));
         }
 

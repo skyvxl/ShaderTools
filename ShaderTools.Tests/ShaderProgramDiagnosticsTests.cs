@@ -108,6 +108,29 @@ public sealed class ShaderProgramDiagnosticsTests
     }
 
     [Fact]
+    public void OnlyThePreferredCopyControlsFadingButBothCopiesReportCompilerErrors()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry, Shared,
+            new JObject { ["file"] = Shared, ["fromLine"] = 2, ["toLine"] = 2, ["preferred"] = true }), Root, Entry)
+            .Compose(file => file == Entry ? "void main() {}" : "first\nrepeated\nlast");
+
+        // Physical lines 2 and 4 refer to the same line in common.glsl.
+        Assert.Empty(Inactive(program, 2, 0, 2, 8).ForFile(Shared));
+        Assert.Equal((1, 0, 1, 8), Range(Assert.Single(Inactive(program, 4, 0, 4, 8).ForFile(Shared))));
+        Assert.Equal((0, 0, 0, 5), Range(Assert.Single(Inactive(program, 1, 0, 2, 8).ForFile(Shared))));
+
+        var first = Issue(2);
+        first["message"] = "Missing first binding";
+        var second = Issue(4);
+        second["message"] = "Missing second binding";
+        var diagnostics = new ShaderProgramDiagnostics(Entry, program, new JObject { ["items"] = new JArray(first, second) }, true);
+        var errors = diagnostics.ForFile(Shared);
+        Assert.Equal(new[] { "Missing first binding", "Missing second binding" }, errors.Select(item => (string)item["message"]!));
+        Assert.All(errors, item => Assert.Equal((1, 4, 1, 7), Range(item)));
+        Assert.Empty(diagnostics.ForFile(Entry));
+    }
+
+    [Fact]
     public void RepeatedLinesAreExcludedEvenWhenOnlyOneCopyIsInactive()
     {
         var program = ShaderProgramSources.Parse(new JArray(Entry,

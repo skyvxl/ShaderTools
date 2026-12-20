@@ -18,16 +18,16 @@ internal sealed class ShaderProgramChecker(string root, JObject settings, string
         using var session = new ShaderProgramSession(root, settings, entry, variant, sources, validate: true);
         await session.StartAsync(initialization, executable, job, log, token).ConfigureAwait(false);
         var program = await session.UpdateAsync(snapshots, token).ConfigureAwait(false);
-        var (report, physical) = await session.ReportAsync(program, token).ConfigureAwait(false);
+        var (report, locations) = await session.ReportAsync(program, snapshots, token).ConfigureAwait(false);
         var diagnostics = new JArray();
-        AddDiagnostics(diagnostics, (JArray)report["items"]!, physical ? program : null, null);
+        AddDiagnostics(diagnostics, (JArray)report["items"]!, locations, null);
         if (report["relatedDocuments"] is JObject related)
         {
             foreach (var item in related.Properties())
             {
                 if (item.Value["items"] is JArray items && Uri.TryCreate(item.Name, UriKind.Absolute, out var file) && file.IsFile)
                 {
-                    AddDiagnostics(diagnostics, items, null, file.LocalPath);
+                    AddDiagnostics(diagnostics, items, locations, file.LocalPath);
                 }
             }
         }
@@ -35,25 +35,25 @@ internal sealed class ShaderProgramChecker(string root, JObject settings, string
         return new JObject { ["diagnostics"] = diagnostics };
     }
 
-    private static void AddDiagnostics(JArray output, JArray items, ShaderProgramText? program, string? relatedFile)
+    private static void AddDiagnostics(JArray output, JArray items, ShaderProgramLocations locations, string? relatedFile)
     {
         foreach (var item in items.OfType<JObject>())
         {
             if ((int?)item["severity"] is not (1 or 2)) { continue; }
             int? line = (int?)item.SelectToken("range.start.line");
             var issue = new JObject { ["severity"] = item["severity"], ["message"] = item["message"] };
-            if (relatedFile != null)
+            if (line is int number)
             {
-                issue["file"] = relatedFile;
-                issue["line"] = line;
-            }
-            else if (line is int number)
-            {
-                issue["programLine"] = number;
-                if (program != null && program.TryMap(number, out var file, out var original))
+                if (relatedFile == null) { issue["programLine"] = number; }
+                var targets = locations.Resolve(number, (int?)item.SelectToken("range.end.line") ?? number, relatedFile);
+                if (targets.Count == 1)
                 {
-                    issue["file"] = file;
-                    issue["line"] = original;
+                    issue["file"] = targets[0].File;
+                    issue["line"] = targets[0].Line;
+                }
+                else if (targets.Count > 1)
+                {
+                    issue["candidates"] = new JArray(targets.Take(32).Select(t => new JObject { ["file"] = t.File, ["line"] = t.Line }));
                 }
             }
             output.Add(issue);

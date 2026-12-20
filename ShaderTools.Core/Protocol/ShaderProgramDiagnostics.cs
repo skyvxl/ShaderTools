@@ -2,6 +2,7 @@ using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 
@@ -13,6 +14,9 @@ public sealed class ShaderProgramDiagnostics
     private readonly Dictionary<string, JArray> files = new(StringComparer.OrdinalIgnoreCase);
 
     public ShaderProgramDiagnostics(string entry, ShaderProgramText program, JObject report, bool physical)
+        : this(entry, program, report, new ShaderProgramLocations(program, physical)) { }
+
+    public ShaderProgramDiagnostics(string entry, ShaderProgramText program, JObject report, ShaderProgramLocations locations)
     {
         (int Line, int Count, string FilePath, int SourceLine)[]? slices = null;
         foreach (var original in report["items"]!.OfType<JObject>())
@@ -54,17 +58,26 @@ public sealed class ShaderProgramDiagnostics
                     Items(part.FilePath).Add(fragment);
                 }
             }
-            else if (physical && range != null &&
-                program.TryMapRange(first, last, out var path, out int source))
+            else
             {
-                range["start"]!["line"] = source;
-                range["end"]!["line"] = source + last - first;
-                Items(path).Add(item);
-            }
-            else if ((int?)item["severity"] is 1 or 2)
-            {
-                // Report generated code and ambiguous logical lines once at the program entry.
-                item["message"] = $"Program line {first + 1}: " + (string?)item["message"];
+                var targets = locations.Resolve(first, last);
+                if (range != null && targets.Count == 1 && program.Contains(targets[0].File))
+                {
+                    var (path, source) = targets[0];
+                    range["start"]!["line"] = source;
+                    range["end"]!["line"] = source + last - first;
+                    Items(path).Add(item);
+                    continue;
+                }
+                if ((int?)item["severity"] is not (1 or 2)) { continue; }
+                // A real #include outside the recipe has its own editor session.
+                string origin = targets.Count switch
+                {
+                    1 => $"{Path.GetFileName(targets[0].File)}:{targets[0].Line + 1}",
+                    > 1 => $"Program line {first + 1} (multiple locations, see Check program)",
+                    _ => $"Program line {first + 1}"
+                };
+                item["message"] = origin + ": " + (string?)item["message"];
                 item["range"] = StartRange();
                 Items(entry).Add(item);
             }

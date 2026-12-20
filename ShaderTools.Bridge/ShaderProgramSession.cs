@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
+using ShaderTools.Core.Preprocessing;
 using ShaderTools.Core.Protocol;
 using System;
 using System.Collections.Generic;
@@ -156,12 +157,24 @@ internal sealed class ShaderProgramSession : IDisposable
         overlays.Remove(file);
     }
 
-    public async Task<(JObject Report, bool Physical)> ReportAsync(ShaderProgramText program, CancellationToken token)
+    public async Task<(JObject Report, ShaderProgramLocations Locations)> ReportAsync(ShaderProgramText program,
+        IReadOnlyList<ShaderDocumentSnapshot> snapshots, CancellationToken token)
     {
         var report = await DiagnoseAsync(server!, Uri, token).ConfigureAwait(false);
+        static bool HasIssues(JToken? items) => items is JArray list && list.Any(d => (int?)d["severity"] is 1 or 2);
+        bool rootIssues = HasIssues(report["items"]);
+        if (!rootIssues && (report["relatedDocuments"] is not JObject related ||
+            !related.Properties().Any(p => HasIssues(p.Value["items"]))))
+        {
+            return (report, new ShaderProgramLocations(program, true));
+        }
+
+        var includes = ReadIncludes(report, snapshots, token);
         bool physical = !program.HasLineDirectives;
-        if (!physical && report["items"]!.Any(d => (int?)d["severity"] is 1 or 2) &&
-            program.PhysicalLineProbe() is string probe)
+        if (!physical && rootIssues &&
+            includes.Values.All(text => text != null && !ShaderLineDirectives.ObservesLineNumbers(text) &&
+                !ShaderDirectives.Read(text).Any(d => d.Name == "line")) &&
+            program.PhysicalLineProbe(allowIncludes: includes.Count != 0) is string probe)
         {
             // Keep the live stage untouched while verifying the coordinates separately.
             await probeGate.WaitAsync(token).ConfigureAwait(false);
@@ -189,7 +202,38 @@ internal sealed class ShaderProgramSession : IDisposable
             }
             finally { probeGate.Release(); }
         }
-        return (report, physical);
+        return (report, new ShaderProgramLocations(program, physical, includes));
+    }
+
+    // Include snapshots can carry their own #line source IDs. glslang can then report
+    // a header error on the stage URI, even when the stage has no directives of its own.
+    private static Dictionary<string, string?> ReadIncludes(JObject report,
+        IReadOnlyList<ShaderDocumentSnapshot> snapshots, CancellationToken token)
+    {
+        var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        if (report["relatedDocuments"] is not JObject related || !related.HasValues) { return result; }
+        var buffers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var snapshot in snapshots)
+        {
+            if (System.Uri.TryCreate(snapshot.Uri, UriKind.Absolute, out var file) && file.IsFile) { buffers[file.LocalPath] = snapshot.Text; }
+        }
+        int remaining = 4 * 1024 * 1024;
+        foreach (var item in related.Properties())
+        {
+            token.ThrowIfCancellationRequested();
+            if (!System.Uri.TryCreate(item.Name, UriKind.Absolute, out var file) || !file.IsFile) { continue; }
+            string path = file.LocalPath;
+            result[path] = null;
+            if (remaining <= 0 || result.Count > 256) { continue; }
+            try
+            {
+                string text = buffers.TryGetValue(path, out var buffer) ? buffer : ReadSource(path);
+                remaining -= text.Length;
+                if (remaining >= 0) { result[path] = text; }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return result;
     }
 
     public Task ShutdownAsync(CancellationToken token) => server?.ShutdownAsync(token) ?? Task.CompletedTask;
