@@ -10,7 +10,7 @@ using Token = ShaderTools.Core.Editor.ShaderCallSyntax.Token;
 
 namespace ShaderTools.Core.Protocol;
 
-/// <summary>Recovers direct GLSL field declarations when the stock server returns no location.</summary>
+/// <summary>Recovers simple GLSL field and parameter declarations when the server returns no location.</summary>
 public static class ShaderFieldDefinition
 {
     private static readonly HashSet<string> GlslExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -19,14 +19,20 @@ public static class ShaderFieldDefinition
         ".rgen", ".rint", ".rahit", ".rchit", ".rmiss", ".rcall"
     };
 
-    public static void TryResolve(JObject request, JObject reply, PositionEncodingConverter documents, long generation)
+    public static void TryResolve(JObject request, JObject reply, PositionEncodingConverter documents, long generation) =>
+        Resolve(request, reply, null, documents, generation);
+
+    public static void TryResolve(JObject request, JObject reply, string source) =>
+        Resolve(request, reply, source, null, 0);
+
+    private static void Resolve(JObject request, JObject reply, string? program, PositionEncodingConverter? documents, long generation)
     {
         if ((string?)request["method"] != "textDocument/definition" || reply["error"] != null ||
             reply["result"] is not (JArray { Count: 0 } or { Type: JTokenType.Null }) ||
-            generation != documents.DocumentGeneration ||
+            (documents != null && generation != documents.DocumentGeneration) ||
             !Uri.TryCreate((string?)request.SelectToken("params.textDocument.uri"), UriKind.Absolute, out Uri uri) ||
             !uri.IsFile || !GlslExtensions.Contains(Path.GetExtension(uri.LocalPath)) ||
-            documents.GetOpenText(uri.AbsoluteUri) is not string source || source.Length > 128 * 1024 ||
+            (program ?? documents?.GetOpenText(uri.AbsoluteUri)) is not string source || source.Length > 128 * 1024 ||
             request.SelectToken("params.position") is not JObject position ||
             (int?)position["line"] is not int line || line < 0 ||
             (int?)position["character"] is not int column || column < 0 ||
@@ -50,7 +56,7 @@ public static class ShaderFieldDefinition
         if (word < 0 || tokens.Count > 16000) { return; }
         var index = new FieldIndex(tokens);
         Token? target = index.Resolve(word);
-        if (target == null || generation != documents.DocumentGeneration) { return; }
+        if (target == null || (documents != null && generation != documents.DocumentGeneration)) { return; }
 
         int targetLine = 0, lineStart = 0;
         for (int i = 0; i < target.Start; i++)
@@ -121,6 +127,7 @@ public static class ShaderFieldDefinition
             if (!Id(receiver) || At(receiver - 1) == ".") { return null; }
             // A bare block member must be in an expression, never a new declarator.
             if (!member && At(receiver - 1) is not ("{" or ";" or "}" or "=" or "(" or "return" or ">" or "<" or "+" or "-")) { return null; }
+            if (!member && Parameter(receiver) is Token parameter) { return parameter; }
 
             int declaration = -1, typeBlock = -1;
             string name = At(receiver);
@@ -173,6 +180,37 @@ public static class ShaderFieldDefinition
             if (declaration < 0) { return null; }
             int target = member ? (typeBlock < 0 ? -1 : FindMember(typeBlock, At(word))) : declaration;
             return target < 0 ? null : tokens[target];
+        }
+
+        private Token? Parameter(int use)
+        {
+            // Only inspect the signature of the enclosing top-level function. The
+            // same source can occur in several functions with identical parameters.
+            int body = owner[use];
+            while (owner[body] >= 0) { body = owner[body]; }
+            if (At(body - 1) != ")" || At(body - 2) == ",") { return null; }
+            int open = body - 2;
+            while (Id(open) || At(open) == ",") { open--; }
+            if (At(open) != "(" || !Id(open - 1) || !Id(open - 2) || At(open - 3) is not ("" or ";" or "}")) { return null; }
+
+            Token? target = null;
+            string name = At(use);
+            for (int i = open + 1; i < body - 1; i += 3)
+            {
+                if (At(i) is "in" or "out" or "inout" or "const") { i++; }
+                if (!Id(i) || !Id(i + 1) || At(i + 2) is not ("," or ")")) { return null; }
+                if (At(i + 1) != name) { continue; }
+                if (target != null) { return null; }
+                target = tokens[i + 1];
+            }
+            if (target == null) { return null; }
+            for (int i = body + 1; i <= use; i++)
+            {
+                if (At(i) != name || end[owner[i]] < use) { continue; }
+                // A local, including an array, inline struct or comma declarator, can shadow the parameter.
+                if ((Id(i - 1) && At(i - 1) != "return") || At(i - 1) is "," or "]" or "}") { return null; }
+            }
+            return target;
         }
 
         private int Struct(string name, int before)

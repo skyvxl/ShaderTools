@@ -55,6 +55,48 @@ public sealed class ShaderFieldDefinitionTests
     }
 
     [Fact]
+    public void RepeatedFunctionBodiesResolveAgainstTheirOwnParameters()
+    {
+        const string signature = "float second(float /* 🌊 */ ";
+        string source = "#version 460\r\nfloat first(float value) {\r\nreturn value;\r\n}\r\n" +
+            signature + "value) {\r\nreturn value;\r\n}\r\n";
+        int first = source.IndexOf("value;", StringComparison.Ordinal);
+        int second = source.LastIndexOf("value;", StringComparison.Ordinal);
+        foreach (bool assembled in new[] { false, true })
+        {
+            var a = Assert.Single(DefinitionLocation.Read(Resolve(source, first, assembled)["result"]));
+            var b = Assert.Single(DefinitionLocation.Read(Resolve(source, second + 2, assembled)["result"]));
+            Assert.Equal((1, "float first(float ".Length), (a.Line, a.Character));
+            Assert.Equal((4, signature.Length), (b.Line, b.Character));
+        }
+    }
+
+    [Fact]
+    public void AClosedSiblingBlockDoesNotShadowAParameter()
+    {
+        const string source = "float f(float x, in float value) { { float value = 0.; } if(x>0.) { return value; } return x; }";
+        AssertTarget(source, "return value", "value", "value)");
+    }
+
+    [Theory]
+    [InlineData("float f(float value) { { float value=1.; return value; } }")]
+    [InlineData("float f(float value) { float sum=0., value=1.; return value; }")]
+    [InlineData("float f(float value) { struct S { float x; } value; return value; }")]
+    [InlineData("float f(float value) { return obj.value; }")]
+    [InlineData("float f(float value) { return value(); }")]
+    [InlineData("float f(float value) { return 1.; } float g() { return value; }")]
+    [InlineData("float f(float value, float value) { return value; }")]
+    [InlineData("float f(float value[2]) { return value[0]; }")]
+    [InlineData("#define value replaced\nfloat f(float value) { return value; }")]
+    [InlineData("#if 0\nfloat f(float value) { return value; }\n#endif")]
+    public void RejectsUnprovenParameterBindings(string source)
+    {
+        int word = source.LastIndexOf("value", StringComparison.Ordinal);
+        Assert.Empty(Resolve(source, word)["result"]!);
+        Assert.Empty(Resolve(source, word, assembled: true)["result"]!);
+    }
+
+    [Fact]
     public void ResolvesGlobalConstantArrayButDeclinesShadowedUses()
     {
         const string global = "const vec2 corners[2] = vec2[](vec2(0),vec2(1)); ";
@@ -85,7 +127,7 @@ public sealed class ShaderFieldDefinitionTests
         Assert.Equal(expected - prefix.LastIndexOf('\n') - 1, result.Character);
     }
 
-    private static JObject Resolve(string source, int offset)
+    private static JObject Resolve(string source, int offset, bool assembled = false)
     {
         const string uri = "file:///C:/project/entities.comp";
         var converter = new PositionEncodingConverter();
@@ -109,7 +151,8 @@ public sealed class ShaderFieldDefinitionTests
         };
         converter.ProcessClientMessage(request);
         var reply = new JObject { ["id"] = 1, ["result"] = new JArray() };
-        ShaderFieldDefinition.TryResolve(request, reply, converter, converter.DocumentGeneration);
+        if (assembled) { ShaderFieldDefinition.TryResolve(request, reply, source); }
+        else { ShaderFieldDefinition.TryResolve(request, reply, converter, converter.DocumentGeneration); }
         converter.ProcessServerMessage(reply);
         return reply;
     }

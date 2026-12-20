@@ -90,6 +90,11 @@ internal sealed class LiveShaderProgram : IDisposable
                 {
                     (await index.ConfigureAwait(false))?.Supplement(projected, response);
                 }
+                if (method == "textDocument/definition" && !session.HasDefines)
+                {
+                    EnsureCurrent(revision);
+                    ShaderFieldDefinition.TryResolve(projected, response, program.Text);
+                }
                 return response;
             }
             async Task<JObject> SendAsync(JObject query)
