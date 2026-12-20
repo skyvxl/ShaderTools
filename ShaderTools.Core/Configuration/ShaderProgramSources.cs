@@ -281,20 +281,45 @@ public sealed class ShaderProgramText
         return new string(masked);
     }
 
-    /// <summary>Maps a physical line. UTF-16 columns are unchanged for the mapped source line.</summary>
-    public bool TryMap(int zeroBasedLine, out string filePath, out int sourceLine)
+    public bool Contains(string absoluteFilePath) =>
+        origins.Any(origin => string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Projects a zero-based file line only when it occurs exactly once in the program.</summary>
+    public bool TryProject(string absoluteFilePath, int sourceLine, out int programLine)
     {
+        programLine = -1;
         foreach (var origin in origins)
         {
-            if (zeroBasedLine < origin.Line) { break; }
-            int offset = zeroBasedLine - origin.Line;
-            if (offset >= origin.Count) { continue; }
+            if (sourceLine < origin.SourceLine || sourceLine - origin.SourceLine >= origin.Count ||
+                !string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (programLine >= 0)
+            {
+                programLine = -1;
+                return false;
+            }
+            programLine = origin.Line + (sourceLine - origin.SourceLine);
+        }
+        return programLine >= 0;
+    }
+
+    /// <summary>Maps a physical line. UTF-16 columns are unchanged for the mapped source line.</summary>
+    public bool TryMap(int zeroBasedLine, out string filePath, out int sourceLine) =>
+        TryMapRange(zeroBasedLine, zeroBasedLine, out filePath, out sourceLine);
+
+    /// <summary>Maps an inclusive, zero-based range contained entirely within one source part.</summary>
+    public bool TryMapRange(int firstLine, int lastLine, out string filePath, out int firstSourceLine)
+    {
+        filePath = string.Empty;
+        firstSourceLine = -1;
+        if (lastLine < firstLine) { return false; }
+        foreach (var origin in origins)
+        {
+            if (firstLine < origin.Line) { break; }
+            if (lastLine - origin.Line >= origin.Count) { continue; }
             filePath = origin.FilePath;
-            sourceLine = origin.SourceLine + offset;
+            firstSourceLine = origin.SourceLine + (firstLine - origin.Line);
             return true;
         }
-        filePath = string.Empty;
-        sourceLine = -1;
         return false;
     }
 }

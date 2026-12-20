@@ -12,6 +12,66 @@ public sealed class ShaderProgramSourcesTests
     private static readonly string Tail = Path.Combine(Root, "local.glsl");
 
     [Fact]
+    public void ProjectsOnlyUniqueSourceLinesAcrossOverlappingSlices()
+    {
+        var recipe = ShaderProgramSources.Parse(JArray.Parse("""
+            [{"text":"#version 460"},{"file":"forward.frag","fromLine":2,"toLine":3},
+             {"file":"FORWARD.FRAG","fromLine":3,"toLine":4}]
+            """), Root, Entry);
+        var program = recipe.Compose(_ => "// omitted\nfloat x;\nfloat y;\nfloat z;");
+        Assert.True(program.Contains(Entry.ToUpperInvariant()));
+        Assert.False(program.Contains(Camera));
+        Assert.False(program.TryProject(Camera, 1, out _));
+        Assert.False(program.TryProject(Entry, 0, out _));
+        Assert.True(program.TryProject(Entry.ToUpperInvariant(), 1, out int first));
+        Assert.Equal(1, first);
+        Assert.False(program.TryProject(Entry, 2, out int ambiguous));
+        Assert.Equal(-1, ambiguous);
+        AssertOrigin(program, 2, Entry, 2);
+        AssertOrigin(program, 3, Path.Combine(Root, "FORWARD.FRAG"), 2);
+        Assert.True(program.TryProject(Entry, 3, out int last));
+        Assert.Equal(4, last);
+        Assert.False(program.TryProject(Entry, int.MinValue, out _));
+        Assert.False(program.TryProject(Entry, int.MaxValue, out _));
+    }
+
+    [Fact]
+    public void MapsRangesOnlyWithinOnePartEvenWhenAdjacentSlicesShareAFile()
+    {
+        var recipe = ShaderProgramSources.Parse(JArray.Parse("""
+            [{"text":"#version 460"},{"file":"forward.frag","fromLine":2,"toLine":3},
+             {"file":"forward.frag","fromLine":4},"camera.glsl"]
+            """), Root, Entry);
+        var program = recipe.Compose(path => path == Entry ? "a\nb\nc\nd\ne" : "f");
+        Assert.True(program.TryMapRange(3, 4, out string file, out int start));
+        Assert.Equal(Entry, file);
+        Assert.Equal(3, start);
+        Assert.False(program.TryMapRange(0, 1, out _, out _));
+        Assert.False(program.TryMapRange(2, 3, out _, out _));
+        Assert.False(program.TryMapRange(4, 5, out _, out _));
+        Assert.False(program.TryMapRange(2, 1, out _, out _));
+        Assert.False(program.TryMapRange(3, int.MaxValue, out _, out _));
+    }
+
+    [Fact]
+    public void SharedEofPositionBelongsToTheNextFileUntilTypingAddsALine()
+    {
+        var recipe = ShaderProgramSources.Parse(new JArray(Camera, Entry), Root, Entry);
+        ShaderProgramText Snapshot(string camera) => recipe.Compose(path => path == Camera ? camera : "void main() {}\n");
+        var before = Snapshot("// 🌊\r\n");
+        Assert.False(before.TryProject(Camera, 1, out _));
+        AssertOrigin(before, 1, Entry, 0);
+        Assert.True(before.TryProject(Entry, 1, out int finalEof));
+        Assert.Equal(2, finalEof);
+
+        var after = Snapshot("// 🌊\r\nfloat v;");
+        Assert.True(after.TryProject(Camera, 1, out int inserted));
+        Assert.Equal(1, inserted);
+        AssertOrigin(after, 1, Camera, 1);
+        AssertOrigin(after, 2, Entry, 0);
+    }
+
+    [Fact]
     public void PhysicalProbePreservesOriginalSnapshotAndLineBoundaries()
     {
         const string text = "#version 460\r\n #line 100 8\r\n// 🌊\n#line 1\nint x;";
