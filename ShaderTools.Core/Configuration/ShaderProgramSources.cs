@@ -26,6 +26,8 @@ public sealed class ShaderProgramSources
     /// <summary>Distinct absolute paths in their first occurrence order.</summary>
     public IReadOnlyList<string> Files { get; }
 
+    public int Count => parts.Length;
+
     public static ShaderProgramSources Parse(JArray sources, string baseDirectory, string entryFile)
     {
         if (sources == null || sources.Count == 0 || sources.Count > MaximumParts)

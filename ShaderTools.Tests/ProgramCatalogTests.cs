@@ -24,6 +24,8 @@ public sealed class ProgramCatalogTests : IDisposable
         Assert.Equal(Path.Combine(workspace, "include"), Assert.Single(variant.Includes));
         Assert.Equal("8u", variant.Defines["BAND_COUNT"]);
         var sources = Assert.IsType<ShaderProgramSources>(variant.Sources);
+        Assert.True(variant.CanCheckProgram);
+        Assert.Equal(4, sources.Count);
         Assert.Equal(new[] { shared, entryFile, tail }, sources.Files);
 
         JObject stock = variant.ToProtocol();

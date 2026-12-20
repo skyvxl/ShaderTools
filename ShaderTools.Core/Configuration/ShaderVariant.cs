@@ -46,6 +46,9 @@ public sealed class ShaderVariant
 
     public ShaderProgramSources? Sources { get; }
 
+    public bool CanCheckProgram => _shadingLanguage == "Glsl" && EntryPoint == "main" &&
+        (Stage ?? VariantCatalog.InferProgramStage(FilePath)) != null;
+
     public bool CanExport { get; }
 
     public JObject ToCatalogEntry(string name, string catalogPath, string? baseDirectory = null)

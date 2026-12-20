@@ -66,6 +66,30 @@ If your engine prepends a header, set `glsl.preamble` or `hlsl.preamble` to its 
 
 In **Shader Explorer > Variants**, choose **Refresh** after editing the catalog, **Activate** to select a variant or **Automatic** to clear it. **Load…** also accepts shader-validator databases.
 
+### GLSL programs built from several files
+
+If your engine joins files before compiling, list them in order in `.shader-variants.json`. This example supplies the version, skips the first line of `lighting.frag` and appends the implementation after `main`.
+
+```json
+[
+  {
+    "name": "Lighting",
+    "file": "lighting.frag",
+    "entryPoint": "main",
+    "sources": [
+      { "text": "#version 460 core" },
+      "common.glsl",
+      { "file": "lighting.frag", "fromLine": 2 },
+      "lighting.glsl"
+    ]
+  }
+]
+```
+
+Each part starts on a new line. `fromLine` and `toLine` count from 1 and include both ends. For a plain `.glsl` file, set `stage` explicitly.
+
+Open a shader, select the entry under **Variants** and choose **Check program**. The check uses unsaved edits and leaves the active variant unchanged. Double-click a diagnostic to open its source when a file and line are available. You can also check a single GLSL variant with `main` this way.
+
 ### Try an inactive branch
 
 1. Right-click a GLSL or HLSL directive such as `#if`, `#ifdef` or `#elif`, or a dimmed line inside the block. Choose **Inspect branch at caret**.
