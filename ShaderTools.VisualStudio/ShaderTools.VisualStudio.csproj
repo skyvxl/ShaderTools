@@ -64,6 +64,7 @@
     <Compile Include="Editor\ShaderInactiveCodeFormat.cs" />
     <Compile Include="Editor\ShaderInactiveCodeTagger.cs" />
     <Compile Include="Editor\ShaderInlayHintTagger.cs" />
+    <Compile Include="Editor\ShaderSignatureHelp.cs" />
     <Compile Include="ShaderToolsPackage.cs" />
     <Compile Include="LanguageClient\ShaderContentTypes.cs" />
     <Compile Include="LanguageClient\ShaderFilePathExports.cs" />
