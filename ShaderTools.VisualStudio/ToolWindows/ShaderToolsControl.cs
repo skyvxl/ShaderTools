@@ -3,6 +3,7 @@ using Microsoft.Win32;
 using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
 using ShaderTools.VisualStudio.Commands;
+using ShaderTools.VisualStudio.Editor;
 using ShaderTools.VisualStudio.LanguageClient;
 using ShaderTools.VisualStudio.Services;
 using System;
@@ -22,7 +23,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TextBlock active = new TextBlock { Text = "Automatic shader context", FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8) };
         private readonly TreeView variants = new TreeView { Margin = new Thickness(8) };
         private readonly TreeView symbols = new TreeView { Margin = new Thickness(8) };
-        private readonly TextBlock detail = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12), Opacity = 0.85 };
+        private readonly TextBlock detail = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 52, Margin = new Thickness(12, 4, 12, 8), Opacity = 0.85 };
         private readonly TextBlock notice = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12) };
         private readonly TextBlock programSummary = new TextBlock { Margin = new Thickness(12, 4, 12, 4), TextWrapping = TextWrapping.Wrap };
         private readonly TreeView programDiagnostics = new TreeView { Margin = new Thickness(8, 0, 8, 8), MaxHeight = 160 };
@@ -37,6 +38,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private ShaderVariant activated => ShaderLanguageClient.Instance?.ActiveVariant;
         private string catalogPath;
         private string catalogRoot;
+        private WorkspaceMonitor workspaceMonitor;
         private bool disposed;
         private bool attached;
         private long refreshVersion;
@@ -89,9 +91,11 @@ namespace ShaderTools.VisualStudio.ToolWindows
             variants.SelectedItemChanged += (_, __) =>
             {
                 selected = (variants.SelectedItem as TreeViewItem)?.Tag as ShaderVariant;
-                detail.Text = selected == null ? "" : selected.EntryPoint + " · " + (selected.Stage ?? "auto stage") + Environment.NewLine + selected.FilePath +
+                string info = selected == null ? "" : selected.EntryPoint + " · " + (selected.Stage ?? "auto stage") +
                     (selected.Defines.Count == 0 ? "" : Environment.NewLine + string.Join(", ", selected.Defines.Select(pair => pair.Key + "=" + pair.Value))) +
                     (selected.Includes.Count == 0 ? "" : Environment.NewLine + string.Join(Environment.NewLine, selected.Includes));
+                detail.Text = selected == null ? "" : Path.GetFileName(selected.FilePath) + " · " + info;
+                detail.ToolTip = selected == null ? null : selected.FilePath + Environment.NewLine + info;
                 InvalidateProgramCheck();
             };
             variants.MouseDoubleClick += (_, __) => Run(ActivateSelectedAsync);
@@ -134,9 +138,26 @@ namespace ShaderTools.VisualStudio.ToolWindows
             DockPanel.SetDock(detail, Dock.Bottom); _=panel.Children.Add(detail);
             programSummary.Visibility = programDiagnostics.Visibility = Visibility.Collapsed;
             ScrollViewer.SetHorizontalScrollBarVisibility(programDiagnostics, ScrollBarVisibility.Disabled);
-            DockPanel.SetDock(programDiagnostics, Dock.Bottom); _=panel.Children.Add(programDiagnostics);
-            DockPanel.SetDock(programSummary, Dock.Bottom); _=panel.Children.Add(programSummary);
-            _=panel.Children.Add(variants);
+            // Keep the variant selector usable even in a short, floating tool window.
+            ScrollViewer.SetHorizontalScrollBarVisibility(variants, ScrollBarVisibility.Disabled);
+            variants.SizeChanged += (_, e) =>
+            {
+                if (e.NewSize.Height < e.PreviousSize.Height && variants.SelectedItem is TreeViewItem item && item.Tag is ShaderVariant)
+                {
+                    item.BringIntoView();
+                }
+            };
+            Grid results = new Grid();
+            results.RowDefinitions.Add(new RowDefinition());
+            results.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            results.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _=results.Children.Add(variants);
+            Grid.SetRow(programSummary, 1);
+            _=results.Children.Add(programSummary);
+            Grid.SetRow(programDiagnostics, 2);
+            _=results.Children.Add(programDiagnostics);
+            results.SizeChanged += (_, e) => programDiagnostics.MaxHeight = Math.Min(160, e.NewSize.Height * 0.45);
+            _=panel.Children.Add(results);
             return panel;
         }
 
@@ -182,17 +203,50 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            if (!attached) { ShaderLanguageClient.ReadyChanged += OnStateChanged; attached = true; }
+            if (attached || disposed) { return; }
+            attached = true;
+            ShaderLanguageClient.ReadyChanged += OnStateChanged;
             UpdateStatus();
-            Run(() => ReloadVariantsAsync(false));
+            Run(async () =>
+            {
+                // VS can restore the tool window before opening the folder or starting a language client.
+                var monitor = new WorkspaceMonitor(OnWorkspaceChanged);
+                workspaceMonitor = monitor;
+                await monitor.InitializeAsync(watchDocuments: false);
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (monitor != workspaceMonitor) { monitor.Dispose(); return; }
+                await ReloadVariantsAsync(false);
+            });
         }
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            Detach();
+        }
+        private void Detach()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!attached) { return; }
             ShaderLanguageClient.ReadyChanged -= OnStateChanged;
             attached = false;
+            workspaceMonitor?.Dispose();
+            workspaceMonitor = null;
             Interlocked.Increment(ref refreshVersion);
             activationVersion++;
             InvalidateProgramCheck();
+        }
+        private void OnWorkspaceChanged()
+        {
+            Run(async () =>
+            {
+                // Read the new root after VS has finished dispatching solution and folder events.
+                long version = Interlocked.Increment(ref refreshVersion);
+                await Task.Yield();
+                if (version != refreshVersion) { return; }
+                activationVersion++;
+                catalogPath = null;
+                await ReloadVariantsAsync(false);
+            });
         }
         private void OnStateChanged(object sender, EventArgs e)
         {
@@ -225,11 +279,20 @@ namespace ShaderTools.VisualStudio.ToolWindows
             long version = Interlocked.Increment(ref refreshVersion);
             InvalidateProgramCheck();
             string root = await WorkspaceContext.GetRootAsync();
+            if (version != refreshVersion) { return; }
             if (string.IsNullOrEmpty(root) && catalogPath != null) { root = Path.GetDirectoryName(catalogPath); }
+            if (catalogRoot != null && !string.Equals(root, catalogRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!updateActive) { catalogPath = null; }
+                catalogRoot = null;
+                variants.Items.Clear();
+            }
             if (string.IsNullOrEmpty(root)) { notice.Text = "Open a solution, folder or shader to load its variants."; return; }
             string activeFile = await WorkspaceContext.GetActiveFileAsync();
             // A shared part may sit outside the entry shader's nested project.
-            if (selection?.Active?.Sources != null && (ShaderContentTypes.ForPath(activeFile) == null ||
+            if (selection?.Active?.Sources != null &&
+                string.Equals(root, ShaderLanguageClient.Instance?.WorkspaceRoot, StringComparison.OrdinalIgnoreCase) &&
+                (ShaderContentTypes.ForPath(activeFile) == null ||
                 selection.Active.Sources.Files.Contains(activeFile, StringComparer.OrdinalIgnoreCase)))
             {
                 activeFile = selection.Active.FilePath;
@@ -251,7 +314,12 @@ namespace ShaderTools.VisualStudio.ToolWindows
                 foreach (ShaderVariant entry in group)
                 {
                     string parts = entry.Sources == null ? "" : "  ·  " + entry.Sources.Count + (entry.Sources.Count == 1 ? " part" : " parts");
-                    _=file.Items.Add(new TreeViewItem { Header = entry.Name + "  ·  " + (entry.Stage ?? "auto") + parts, Tag = entry, ToolTip = entry.EntryPoint });
+                    string caption = entry.Name + "  ·  " + (entry.Stage ?? "auto") + parts;
+                    _=file.Items.Add(new TreeViewItem
+                    {
+                        Header = new TextBlock { Text = caption, TextTrimming = TextTrimming.CharacterEllipsis },
+                        Tag = entry, ToolTip = caption + Environment.NewLine + entry.EntryPoint
+                    });
                 }
 
                 _=variants.Items.Add(file);
@@ -268,7 +336,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
                     v.FilePath.Equals(selection.Active.FilePath, StringComparison.OrdinalIgnoreCase) && v.Name == selection.Active.Name);
                 if (updated != null)
                 {
-                    await ActivateAsync(updated);
+                    await ActivateAsync(updated, focusProgram: false);
                 }
                 else
                 {
@@ -294,7 +362,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             return selected == null ? Task.CompletedTask : ActivateAsync(selected);
         }
 
-        private async Task ActivateAsync(ShaderVariant variant)
+        private async Task ActivateAsync(ShaderVariant variant, bool focusProgram = true)
         {
             long intent = ++activationVersion;
             InvalidateProgramCheck();
@@ -302,7 +370,17 @@ namespace ShaderTools.VisualStudio.ToolWindows
             ShaderLanguageClient client = await ShaderLanguageClient.StartForVariantAsync(variant, cancellation.Token);
             if (intent != activationVersion || !attached || disposed) { return; }
             await client.SetVariantAsync(variant, cancellation.Token);
-            if (intent == activationVersion && attached && !disposed) { UpdateStatus(); }
+            if (intent != activationVersion || !attached || disposed) { return; }
+            UpdateStatus();
+            if (!focusProgram || variant.Sources == null) { return; }
+
+            // A shared file in a background tab should not keep an unrelated editor in front.
+            string current = await WorkspaceContext.GetActiveFileAsync();
+            if (intent == activationVersion && !variant.Sources.Files.Contains(current, StringComparer.OrdinalIgnoreCase))
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellation.Token);
+                VsShellUtilities.OpenDocument(ServiceProvider.GlobalProvider, ShaderLanguageClient.ActivationFile(variant));
+            }
         }
 
         private void UpdateProgramButtons()
@@ -315,8 +393,22 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         private void ClearProgramResults()
         {
+            ShaderEditorBufferState.SourceEdited -= OnSourceEdited;
+            detail.Visibility = Visibility.Visible;
             programDiagnostics.Items.Clear();
             programSummary.Visibility = programDiagnostics.Visibility = Visibility.Collapsed;
+        }
+
+        private void OnSourceEdited(string uri)
+        {
+            ShaderUiNotifications.Post(() =>
+            {
+                if (!attached || disposed || selected == null || !Uri.TryCreate(uri, UriKind.Absolute, out Uri file) || !file.IsFile) { return; }
+                if (selected.Sources == null || selected.Sources.Files.Contains(file.LocalPath, StringComparer.OrdinalIgnoreCase))
+                {
+                    InvalidateProgramCheck();
+                }
+            });
         }
 
         private void InvalidateProgramCheck()
@@ -338,7 +430,9 @@ namespace ShaderTools.VisualStudio.ToolWindows
             using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             programCheck = request;
             ClearProgramResults();
+            ShaderEditorBufferState.SourceEdited += OnSourceEdited;
             programSummary.Text = "Checking " + variant.Name + "…";
+            detail.Visibility = Visibility.Collapsed;
             programSummary.Visibility = Visibility.Visible;
             UpdateProgramButtons();
 
@@ -476,6 +570,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         public void Dispose()
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
             if (disposed)
             {
                 return;
@@ -483,7 +578,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
             disposed = true;
             lifetime.Cancel();
-            ShaderLanguageClient.ReadyChanged -= OnStateChanged;
+            Detach();
             Loaded -= OnLoaded;
             Unloaded -= OnUnloaded;
         }

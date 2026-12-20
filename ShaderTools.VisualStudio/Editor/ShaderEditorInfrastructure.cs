@@ -121,6 +121,7 @@ namespace ShaderTools.VisualStudio.Editor
 
     internal sealed class ShaderEditorBufferState : IDisposable
     {
+        internal static event Action<string> SourceEdited;
         private readonly object gate = new object();
         private readonly ITextBuffer buffer;
         private readonly IClassificationType inactiveClassification;
@@ -139,7 +140,10 @@ namespace ShaderTools.VisualStudio.Editor
         {
             this.buffer = buffer;
             this.inactiveClassification = inactiveClassification;
+            buffer.Changed += OnTextChanged;
         }
+
+        private void OnTextChanged(object sender, TextContentChangedEventArgs e) => SourceEdited?.Invoke(DocumentUri);
 
         internal ShaderFoldingTagger GetFoldingTagger()
         {
@@ -311,6 +315,7 @@ namespace ShaderTools.VisualStudio.Editor
                 uriListeners.Clear();
             }
 
+            buffer.Changed -= OnTextChanged;
             if (currentDocument != null)
             {
                 currentDocument.FileActionOccurred -= OnFileActionOccurred;

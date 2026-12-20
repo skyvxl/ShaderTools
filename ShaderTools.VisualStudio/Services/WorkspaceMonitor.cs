@@ -18,7 +18,7 @@ namespace ShaderTools.VisualStudio.Services
         private readonly Action changed;
         internal WorkspaceMonitor(Action changed) { this.changed = changed; }
 
-        internal async Task InitializeAsync()
+        internal async Task InitializeAsync(bool watchDocuments = true)
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
             solution = await AsyncServiceProvider.GlobalProvider.GetServiceAsync(typeof(SVsSolution)) as IVsSolution;
@@ -27,6 +27,7 @@ namespace ShaderTools.VisualStudio.Services
                 _=ErrorHandler.ThrowOnFailure(solution.AdviseSolutionEvents(this, out cookie));
             }
 
+            if (!watchDocuments) { return; }
             DTE dte = await AsyncServiceProvider.GlobalProvider.GetServiceAsync(typeof(SDTE)) as DTE;
             windowEvents = dte?.Events.WindowEvents;
             if (windowEvents != null)

@@ -320,7 +320,7 @@ namespace ShaderTools.VisualStudio.LanguageClient
             return NotifyAsync("textDocument/didChangeShaderVariant", parameters);
         }
 
-        private static string ActivationFile(ShaderVariant variant) =>
+        internal static string ActivationFile(ShaderVariant variant) =>
             variant.Sources != null && ShaderContentTypes.ForPath(variant.FilePath) == null
                 ? variant.Sources.Files.FirstOrDefault(file => ShaderContentTypes.ForPath(file) == ShaderContentTypes.Glsl)
                     ?? throw new InvalidOperationException("The selected program needs a source file recognized by the GLSL editor.")
