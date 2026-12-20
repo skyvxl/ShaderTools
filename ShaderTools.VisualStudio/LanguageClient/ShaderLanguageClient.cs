@@ -75,6 +75,8 @@ namespace ShaderTools.VisualStudio.LanguageClient
             {
                 _=pending.TrySetCanceled();
             }
+            // Discarding an unsaved buffer switches the compiler back to disk without a text edit.
+            ShaderEditorBufferState.NotifySourceChanged();
         }
         public async Task EnsureDocumentAsync(string path, CancellationToken token)
         {

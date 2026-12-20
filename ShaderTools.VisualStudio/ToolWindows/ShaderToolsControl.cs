@@ -37,6 +37,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private Button checkProgramButton;
         private Button deactivateButton;
         private CancellationTokenSource programCheck;
+        private Action sourceChanged;
         private ShaderVariant selected;
         private ShaderVariant displayedProgram;
         private ShaderVariant pendingProgram;
@@ -554,22 +555,24 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         private void ClearProgramResults()
         {
-            ShaderEditorBufferState.SourceEdited -= OnSourceEdited;
+            ShaderEditorBufferState.SourceChanged -= sourceChanged;
+            sourceChanged = null;
             detail.Visibility = Visibility.Visible;
             programDiagnostics.Items.Clear();
             programSummary.Visibility = programDiagnostics.Visibility = Visibility.Collapsed;
         }
 
-        private void OnSourceEdited(string uri)
+        private void WatchProgramInputs()
         {
-            ShaderUiNotifications.Post(() =>
+            // Includes can be transitive and absent from the catalog. A queued notification
+            // belongs only to the check that subscribed, even after its report is displayed.
+            Action handler = null;
+            handler = () => ShaderUiNotifications.Post(() =>
             {
-                if (!attached || disposed || selected == null || !Uri.TryCreate(uri, UriKind.Absolute, out Uri file) || !file.IsFile) { return; }
-                if (selected.Sources == null || selected.Sources.Files.Contains(file.LocalPath, StringComparer.OrdinalIgnoreCase))
-                {
-                    InvalidateProgramCheck();
-                }
+                if (ReferenceEquals(sourceChanged, handler)) { InvalidateProgramCheck(); }
             });
+            sourceChanged = handler;
+            ShaderEditorBufferState.SourceChanged += handler;
         }
 
         private void InvalidateProgramCheck()
@@ -591,7 +594,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             programCheck = request;
             ClearProgramResults();
-            ShaderEditorBufferState.SourceEdited += OnSourceEdited;
+            WatchProgramInputs();
             programSummary.Text = "Checking " + variant.Name + "…";
             detail.Visibility = Visibility.Collapsed;
             programSummary.Visibility = Visibility.Visible;
