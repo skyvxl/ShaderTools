@@ -14,6 +14,7 @@ namespace ShaderTools.Bridge;
 /// <summary>One isolated compiler and a virtual GLSL stage. The caller serializes snapshot updates.</summary>
 internal sealed class ShaderProgramSession : IDisposable
 {
+    private const int MaximumCachedCharacters = 256 * 1024;
     private readonly string root;
     private readonly JObject settings;
     private readonly ShaderProgramSources parts;
@@ -24,7 +25,25 @@ internal sealed class ShaderProgramSession : IDisposable
     private volatile HashSet<string>? dependencies;
     private int version;
     private ProjectServer? server;
-    private bool hasIncludes;
+    private string? lastStage;
+    private volatile CleanReport? clean;
+    private volatile bool probeOnNextEdit;
+
+    private sealed class CleanReport(string text, JArray items)
+    {
+        public readonly string Text = text;
+        public readonly JArray Items = (JArray)items.DeepClone();
+    }
+
+    // An included file can change without an edit to the assembled text. Never
+    // retain compiler state across manual checks or reuse results in that case.
+    private static bool MayHaveIncludes(string text) =>
+        text.Contains("include") || text.Contains("\\\n") || text.Contains("\\\r");
+
+    private static bool Cacheable(string text) => text.Length <= MaximumCachedCharacters && !MayHaveIncludes(text);
+
+    internal static bool CanReuse(ShaderProgramText program, JObject report) =>
+        Cacheable(program.Text) && report["relatedDocuments"] is not { HasValues: true };
 
     public ShaderProgramSession(string root, JObject settings, string entry, JObject variant, JArray sources, bool validate)
     {
@@ -63,7 +82,7 @@ internal sealed class ShaderProgramSession : IDisposable
     {
         token.ThrowIfCancellationRequested();
         server = new ProjectServer(root, settings, executable, null, job, (_, _) => Task.CompletedTask,
-            (_, ex) => log("Shader program compiler stopped: " + ex.Message), log);
+            (_, ex) => log("Shader program compiler stopped: " + ex.Message), log, glslOnly: true);
         RequireResult(await server.InitializeAsync(initialization, token).ConfigureAwait(false));
         await server.WriteAsync(Message("initialized", new JObject()), token).ConfigureAwait(false);
     }
@@ -82,13 +101,16 @@ internal sealed class ShaderProgramSession : IDisposable
             token.ThrowIfCancellationRequested();
             return ReadSource(file);
         }, buffers);
+        if (lastStage != null && lastStage == program.Text) { return program; }
+        lastStage = null;
         await SetTextAsync(Uri, program.Text, token).ConfigureAwait(false);
-        hasIncludes = program.Text.IndexOf("include", StringComparison.Ordinal) >= 0;
+        bool hasIncludes = MayHaveIncludes(program.Text);
         dependencies = hasIncludes ? null : new HashSet<string>();
         if (overlays.Count != 0 || (hasIncludes && buffers.Count != 0))
         {
-            await UpdateIncludesAsync(buffers, token).ConfigureAwait(false);
+            await UpdateIncludesAsync(buffers, hasIncludes, token).ConfigureAwait(false);
         }
+        if (!hasIncludes && program.Text.Length <= MaximumCachedCharacters) { lastStage = program.Text; }
         return program;
     }
 
@@ -108,7 +130,7 @@ internal sealed class ShaderProgramSession : IDisposable
         }), token).ConfigureAwait(false);
     }
 
-    private async Task UpdateIncludesAsync(Dictionary<string, ShaderDocumentSnapshot> buffers, CancellationToken token)
+    private async Task UpdateIncludesAsync(Dictionary<string, ShaderDocumentSnapshot> buffers, bool hasIncludes, CancellationToken token)
     {
         foreach (var file in overlays.Keys.ToArray())
         {
@@ -158,51 +180,82 @@ internal sealed class ShaderProgramSession : IDisposable
     }
 
     public async Task<(JObject Report, ShaderProgramLocations Locations)> ReportAsync(ShaderProgramText program,
-        IReadOnlyList<ShaderDocumentSnapshot> snapshots, CancellationToken token)
+        IReadOnlyList<ShaderDocumentSnapshot> snapshots, CancellationToken token, Action? ensureCurrent = null)
     {
-        var report = await DiagnoseAsync(server!, Uri, token).ConfigureAwait(false);
+        // Undo commonly restores the previous valid program. Always use the current
+        // source map: identical assembled text can come from different slices.
+        if (clean is { } cached && cached.Text == program.Text)
+        {
+            return (new JObject { ["items"] = cached.Items.DeepClone() }, new ShaderProgramLocations(program, true));
+        }
+        JObject report;
+        JObject? second = null;
+        // The server waits for a quiet interval before handling a batch. When the
+        // previous compile needed a second pass, submit both queries in one batch.
+        if (probeOnNextEdit && Cacheable(program.Text) && program.PhysicalLineProbe() is string earlyProbe)
+        {
+            (report, second) = await ProbeAsync(earlyProbe, null, token, ensureCurrent).ConfigureAwait(false);
+        }
+        else { report = await DiagnoseAsync(server!, Uri, token).ConfigureAwait(false); }
+        ensureCurrent?.Invoke();
+        probeOnNextEdit = false;
         static bool HasIssues(JToken? items) => items is JArray list && list.Any(d => (int?)d["severity"] is 1 or 2);
         bool rootIssues = HasIssues(report["items"]);
         if (!rootIssues && (report["relatedDocuments"] is not JObject related ||
             !related.Properties().Any(p => HasIssues(p.Value["items"]))))
         {
+            if (report["items"] is JArray { Count: <= 256 } items && CanReuse(program, report))
+            {
+                clean = new CleanReport(program.Text, items);
+            }
             return (report, new ShaderProgramLocations(program, true));
         }
 
         var includes = ReadIncludes(report, snapshots, token);
         bool physical = !program.HasLineDirectives;
-        if (!physical && rootIssues &&
-            includes.Values.All(text => text != null && !ShaderLineDirectives.ObservesLineNumbers(text) &&
-                !ShaderDirectives.Read(text).Any(d => d.Name == "line")) &&
-            program.PhysicalLineProbe(allowIncludes: includes.Count != 0) is string probe)
+        if (!physical && rootIssues && includes.Values.All(text => text != null &&
+            !ShaderLineDirectives.ObservesLineNumbers(text) && !ShaderDirectives.Read(text).Any(d => d.Name == "line")))
         {
-            // Keep the live stage untouched while verifying the coordinates separately.
-            await probeGate.WaitAsync(token).ConfigureAwait(false);
-            try
+            if (second == null && program.PhysicalLineProbe(allowIncludes: includes.Count != 0) is string probe)
             {
-                var document = new JObject { ["uri"] = probeUri, ["version"] = ++probeVersion };
-                var payload = new JObject { ["textDocument"] = document };
-                if (probeVersion == 1)
-                {
-                    document["languageId"] = "glsl";
-                    document["text"] = probe;
-                    await server!.WriteAsync(Message("textDocument/didOpen", payload), token).ConfigureAwait(false);
-                }
-                else
-                {
-                    payload["contentChanges"] = new JArray(new JObject { ["text"] = probe });
-                    await server!.WriteAsync(Message("textDocument/didChange", payload), token).ConfigureAwait(false);
-                }
-                var second = await DiagnoseAsync(server, probeUri, token).ConfigureAwait(false);
-                if (Identities(report).SequenceEqual(Identities(second)))
-                {
-                    physical = true;
-                    report["items"] = second["items"];
-                }
+                (_, second) = await ProbeAsync(probe, report, token, ensureCurrent).ConfigureAwait(false);
+                ensureCurrent?.Invoke();
             }
-            finally { probeGate.Release(); }
+            if (second != null && Identities(report).SequenceEqual(Identities(second)))
+            {
+                physical = true;
+                report["items"] = second["items"];
+                probeOnNextEdit = true;
+            }
         }
         return (report, new ShaderProgramLocations(program, physical, includes));
+    }
+
+    private async Task<(JObject Original, JObject Probe)> ProbeAsync(string probe, JObject? original,
+        CancellationToken token, Action? ensureCurrent)
+    {
+        await probeGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            ensureCurrent?.Invoke();
+            var document = new JObject { ["uri"] = probeUri, ["version"] = ++probeVersion };
+            var payload = new JObject { ["textDocument"] = document };
+            if (probeVersion == 1)
+            {
+                document["languageId"] = "glsl";
+                document["text"] = probe;
+                await server!.WriteAsync(Message("textDocument/didOpen", payload), token).ConfigureAwait(false);
+            }
+            else
+            {
+                payload["contentChanges"] = new JArray(new JObject { ["text"] = probe });
+                await server!.WriteAsync(Message("textDocument/didChange", payload), token).ConfigureAwait(false);
+            }
+            if (original != null) { return (original, await DiagnoseAsync(server, probeUri, token).ConfigureAwait(false)); }
+            var pair = await Task.WhenAll(DiagnoseAsync(server, Uri, token), DiagnoseAsync(server, probeUri, token)).ConfigureAwait(false);
+            return (pair[0], pair[1]);
+        }
+        finally { probeGate.Release(); }
     }
 
     // Include snapshots can carry their own #line source IDs. glslang can then report
@@ -235,8 +288,6 @@ internal sealed class ShaderProgramSession : IDisposable
         }
         return result;
     }
-
-    public Task ShutdownAsync(CancellationToken token) => server?.ShutdownAsync(token) ?? Task.CompletedTask;
 
     public void Dispose() => server?.Dispose();
 

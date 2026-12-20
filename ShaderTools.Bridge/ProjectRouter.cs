@@ -30,6 +30,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private readonly Dictionary<string, string> languages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (ProjectServer server, JToken id)> callbacks = new ConcurrentDictionary<string, (ProjectServer, JToken)>();
     private readonly object checkGate = new object();
+    private readonly ShaderProgramChecker checker;
     private (JToken Id, CancellationTokenSource Cancellation)? programCheck;
     private long callbackId;
     private string workspace;
@@ -54,6 +55,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         this.documents = documents;
         this.job = job;
         this.log = log;
+        checker = new ShaderProgramChecker(executable, job, log);
     }
 
     public string? CompilationRoot(string uri) =>
@@ -133,6 +135,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 shuttingDown = true;
                 StopPrograms();
                 lock (checkGate) { programCheck?.Cancellation.Cancel(); }
+                checker.Dispose();
                 using (var grace = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
                     grace.CancelAfter(TimeSpan.FromSeconds(1));
@@ -245,7 +248,14 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             }
             if (method is "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose" or "textDocument/didSave")
             {
-                foreach (var program in live.All) { program.Refresh(key); }
+                IReadOnlyList<ShaderDocumentSnapshot>? snapshots = null;
+                foreach (var program in live.All)
+                {
+                    if (program.DependsOn(key))
+                    {
+                        program.Refresh(snapshots ??= documents.CaptureOpenDocuments());
+                    }
+                }
             }
             overlaysDirty = true;
         }
@@ -667,10 +677,10 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         {
             cancellation.CancelAfter(TimeSpan.FromSeconds(12));
             string root = ProjectRoot(entry.AbsoluteUri);
-            var checker = new ShaderProgramChecker(root, (JObject)Settings(root).DeepClone(), executable, job, log);
+            var settings = (JObject)Settings(root).DeepClone();
             var snapshots = documents.CaptureOpenDocuments();
             var token = cancellation.Token;
-            var result = await Task.Run(() => checker.CheckAsync(initialization!, entry.LocalPath, selected,
+            var result = await Task.Run(() => checker.CheckAsync(initialization!, root, settings, entry.LocalPath, selected,
                 sources, snapshots, token), token).ConfigureAwait(false);
             return Result(request, result);
         }
@@ -804,6 +814,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     public void Dispose()
     {
         lifetime.Cancel();
+        checker.Dispose();
         StopPrograms();
         foreach (var server in servers.Values) { Remove(server); }
     }

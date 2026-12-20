@@ -21,7 +21,9 @@ internal sealed class LiveShaderProgram : IDisposable
     private readonly Task started;
     private readonly Action<JObject, Func<bool>> publish;
     private readonly Action<string> log;
+    private readonly Timer publishTimer;
     private volatile Revision? current;
+    private Revision? scheduled;
 
     public LiveShaderProgram(ShaderProgramSession session, Uri entry, JObject variant, JArray? sources, PositionEncodingConverter documents,
         Func<CancellationToken, Task> start, Action<JObject, Func<bool>> publish, Action<string> log)
@@ -34,6 +36,7 @@ internal sealed class LiveShaderProgram : IDisposable
         Variant = (JObject)variant.DeepClone();
         this.sources = (JArray?)sources?.DeepClone();
         Files = Ordered ? session.Files : new[] { entry.LocalPath };
+        publishTimer = new Timer(PublishLatest, null, Timeout.Infinite, Timeout.Infinite);
         started = Task.Run(() => start(lifetime.Token));
     }
 
@@ -45,16 +48,25 @@ internal sealed class LiveShaderProgram : IDisposable
     public IReadOnlyList<string> Files { get; }
     public bool Contains(string file) => Files.Contains(file, StringComparer.OrdinalIgnoreCase);
     public bool MayInclude(string file) => session.MayInclude(file);
+    public bool DependsOn(string file) => session.Files.Contains(file, StringComparer.OrdinalIgnoreCase) || MayInclude(file);
 
     // When a shared source changes owners, its new owner may already have a cached report.
-    public void Republish() => _ = PublishAsync(current!);
-
-    public void Refresh(string? changed = null)
+    public void Republish()
     {
-        if (changed != null && !session.Files.Contains(changed, StringComparer.OrdinalIgnoreCase) && !session.MayInclude(changed)) { return; }
-        var revision = new Revision(this, documents.CaptureOpenDocuments());
-        current = revision;
-        _ = PublishAsync(revision);
+        // A pull can start the same analysis immediately. Typing resets one timer per program.
+        Volatile.Write(ref scheduled, current);
+        publishTimer.Change(120, Timeout.Infinite);
+    }
+
+    private void PublishLatest(object? state)
+    {
+        if (Interlocked.Exchange(ref scheduled, null) is { } revision) { _ = PublishAsync(revision); }
+    }
+
+    public void Refresh(IReadOnlyList<ShaderDocumentSnapshot>? snapshots = null)
+    {
+        current = new Revision(this, snapshots ?? documents.CaptureOpenDocuments());
+        Republish();
     }
 
     public async Task<JObject> RequestAsync(JObject request, string file, Func<JObject, Task<JObject>> fallback)
@@ -168,7 +180,8 @@ internal sealed class LiveShaderProgram : IDisposable
         {
             var text = await revision.Text.Value.ConfigureAwait(false);
             EnsureCurrent(revision);
-            var (report, locations) = await session.ReportAsync(text, snapshots, lifetime.Token).ConfigureAwait(false);
+            var (report, locations) = await session.ReportAsync(text, snapshots, lifetime.Token, () => EnsureCurrent(revision)).ConfigureAwait(false);
+            EnsureCurrent(revision);
             return (new ShaderProgramDiagnostics(Entry.LocalPath, text, report, locations), report["items"] as JArray);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -182,8 +195,6 @@ internal sealed class LiveShaderProgram : IDisposable
     {
         try
         {
-            // Pull requests start the same task immediately. Typing alone coalesces into one update.
-            await Task.Delay(120, lifetime.Token).ConfigureAwait(false);
             EnsureCurrent(revision);
             var report = await revision.Diagnostics.Value.ConfigureAwait(false);
             foreach (string file in Files)
@@ -191,7 +202,7 @@ internal sealed class LiveShaderProgram : IDisposable
                 EnsureCurrent(revision);
                 string uri = new Uri(file).AbsoluteUri;
                 var parameters = new JObject { ["uri"] = uri, ["diagnostics"] = report.Mapped.ForFile(file) };
-                if (revision.Versions.TryGetValue(uri, out int version)) { parameters["version"] = version; }
+                if (revision.Versions.Value.TryGetValue(uri, out int version)) { parameters["version"] = version; }
                 publish(parameters, () => revision == current && !lifetime.IsCancellationRequested);
             }
         }
@@ -207,6 +218,7 @@ internal sealed class LiveShaderProgram : IDisposable
 
     public void Dispose()
     {
+        publishTimer.Dispose();
         lifetime.Cancel();
         _ = started.ContinueWith(task =>
         {
@@ -219,7 +231,7 @@ internal sealed class LiveShaderProgram : IDisposable
     {
         public Revision(LiveShaderProgram owner, IReadOnlyList<ShaderDocumentSnapshot> snapshots)
         {
-            Versions = snapshots.ToDictionary(snapshot => snapshot.Uri, snapshot => snapshot.Version, StringComparer.OrdinalIgnoreCase);
+            Versions = new(() => snapshots.ToDictionary(snapshot => snapshot.Uri, snapshot => snapshot.Version, StringComparer.OrdinalIgnoreCase));
             Text = new Lazy<Task<ShaderProgramText>>(() => Task.Run(() => owner.PrepareAsync(this, snapshots)));
             Diagnostics = new(() => owner.ReportAsync(this, snapshots));
             ForwardFunctions = new(() => owner.IndexFunctionsAsync(this));
@@ -228,6 +240,6 @@ internal sealed class LiveShaderProgram : IDisposable
         public Lazy<Task<ShaderProgramText>> Text { get; }
         public Lazy<Task<(ShaderProgramDiagnostics Mapped, JArray? Items)>> Diagnostics { get; }
         public Lazy<Task<ForwardShaderFunctions?>> ForwardFunctions { get; }
-        public IReadOnlyDictionary<string, int> Versions { get; }
+        public Lazy<IReadOnlyDictionary<string, int>> Versions { get; }
     }
 }
