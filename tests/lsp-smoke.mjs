@@ -914,6 +914,15 @@ async function main() {
       });
       assert.deepEqual(help.signatures[0].parameters.map(p => p.label), ["colorTex", "blendTex"]);
       assert.equal(help.activeParameter, 1);
+      const commented = text.replace("imageA, imageB", "imageA, // вес, 🎨\r\n    imageB");
+      connection.notify("textDocument/didChange", {
+        textDocument: { ...textDocument, version: 2 }, contentChanges: [{ text: commented }],
+      });
+      const continued = await connection.request("textDocument/signatureHelp", {
+        textDocument, position: positionAt(commented, "imageB)"), context: { triggerKind: 1, isRetrigger: false },
+      });
+      assert.deepEqual(continued.signatures[0].parameters.map(p => p.label), ["colorTex", "blendTex"]);
+      assert.equal(continued.activeParameter, 1);
     } finally {
       connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
       activeVariant = null;

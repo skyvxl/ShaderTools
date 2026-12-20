@@ -144,6 +144,20 @@ public class NestedSignatureHelpTests
     }
 
     [Fact]
+    public async Task SignatureAcrossLineCommentUsesOriginalCallAndSkipsCommentCommas()
+    {
+        var request = AtCaret("float x = paint(a, // цвет, 🎨\r\n    |b);", out var docs);
+        var result = await NestedSignatureHelp.RequestAsync(request, docs, query =>
+        {
+            if ((string?)query["method"] != "textDocument/hover") { return Task.FromResult(JObject.Parse("{id:1,result:null}")); }
+            Assert.Equal(0, (int?)query.SelectToken("params.position.line"));
+            Assert.Equal(10, (int?)query.SelectToken("params.position.character"));
+            return Task.FromResult(JObject.Parse("{result:{contents:{value:'```glsl\\nfloat paint(float a, float b)\\n```'}}}"));
+        });
+        Assert.Equal(1, (int?)result.SelectToken("result.activeParameter"));
+    }
+
+    [Fact]
     public async Task SignatureUsesTheSameWrappedNamesAsInlayHints()
     {
         const string source = "#define TEX(x) sampler2D x\n" +

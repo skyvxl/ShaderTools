@@ -34,7 +34,7 @@ public static class NestedSignatureHelp
             (int?)request.SelectToken("params.position.character") is not int column || column < 0 ||
             !PositionEncodingConverter.TryScalarToUtf16(text, line, column, out int utf16) ||
             !PositionEncodingConverter.TryGetLine(text, line, out int start, out _) ||
-            ShaderCallSyntax.SignatureCall(text, start + utf16, line) is not { } call)
+            ShaderCallSyntax.SignatureCall(text, start + utf16, line, start) is not { } call)
         {
             return await primary.ConfigureAwait(false);
         }

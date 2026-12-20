@@ -71,6 +71,25 @@ public sealed class InlayHintCacheTests
     public void EmptyMiddleArgumentDoesNotRenumberLaterArguments()
         => Assert.Equal(new[] { "a:", "s:" }, Ready(Text("3.3, /* empty */ , 5")).Hints.Select(h => h.Label));
 
+    [Theory]
+    [InlineData("/* цвет, 🎨 */ ", 0)]
+    [InlineData("// цвет, 🎨\r\n    ", 1)]
+    public void CommentBetweenArgumentsKeepsHintsWhenServerOmitsTheCall(string comment, int line)
+    {
+        var cache = new InlayHintCache();
+        cache.SetExternalSignatures(["vec4 combine(RESOURCE(colorTex), RESOURCE(blendTex))"]);
+        const string original = "combine(a, b)";
+        string edited = original.Replace(", ", ", " + comment);
+        cache.Replace(1, [new(0, 8, "colorTex:", false, true), new(0, 11, "blendTex:", false, true)], original);
+        object first = cache.Hints[0].Identity;
+        Edit(cache, original, edited);
+        cache.Replace(2, [], edited);
+        Assert.Equal(new[] { "colorTex:", "blendTex:" }, cache.Hints.Select(h => h.Label));
+        Assert.Same(first, cache.Hints[0].Identity);
+        Assert.Equal(line, cache.Hints[1].Line);
+        Assert.Equal(edited.Split('\n')[line].LastIndexOf('b'), cache.Hints[1].Character);
+    }
+
     [Fact]
     public void NestedCallsAndArrayCommasDoNotConsumeOuterParameterSlots()
     {
