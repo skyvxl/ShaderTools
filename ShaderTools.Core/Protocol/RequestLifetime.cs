@@ -197,7 +197,7 @@ public sealed class RequestLimits
         return method switch
         {
             "initialize" => InitializeMilliseconds,
-            "textDocument/diagnostic" or "workspace/symbol" or "textDocument/documentSymbol" or "textDocument/formatting" or "textDocument/rangeFormatting" or "shaderTools/preprocessor" => AnalysisMilliseconds,
+            "textDocument/diagnostic" or "workspace/symbol" or "textDocument/documentSymbol" or "textDocument/formatting" or "textDocument/rangeFormatting" or "shaderTools/preprocessor" or "shaderTools/checkProgram" => AnalysisMilliseconds,
             "shutdown" => Math.Min(3000, InteractiveMilliseconds),
             _ => InteractiveMilliseconds
         };

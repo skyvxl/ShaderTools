@@ -219,11 +219,7 @@ public static class VariantCatalog
             {
                 throw ConfigurationJson.Invalid(catalogPath, sourcesPropertyPath, "requires a GLSL shader with entry point 'main'");
             }
-            stage ??= InferStage(shaderFile);
-            if (stage == null && Path.GetExtension(shaderFile).Equals(".glsl", StringComparison.OrdinalIgnoreCase))
-            {
-                stage = InferStage(Path.GetFileNameWithoutExtension(shaderFile));
-            }
+            stage ??= InferProgramStage(shaderFile);
             if (stage == null)
             {
                 throw ConfigurationJson.Invalid(catalogPath, propertyPath + ".stage", "requires an explicit stage when the filename does not specify one");
@@ -343,13 +339,29 @@ public static class VariantCatalog
         return null;
     }
 
-    internal static string? InferStage(string shaderFile) => Path.GetExtension(shaderFile).ToLowerInvariant() switch
+    private static readonly Dictionary<string, string> StageExtensions = new(StringComparer.Ordinal)
     {
-        ".frag" => "fragment", ".vert" => "vertex", ".comp" => "compute", ".geom" => "geometry",
-        ".tesc" => "tesselationControl", ".tese" => "tesselationEvaluation", ".task" => "task", ".mesh" => "mesh",
-        ".rgen" => "rayGeneration", ".rchit" => "closestHit", ".rahit" => "anyHit", ".rcall" => "callable",
-        ".rmiss" => "miss", ".rint" => "intersect", _ => null
+        ["fragment"] = ".frag", ["vertex"] = ".vert", ["compute"] = ".comp", ["geometry"] = ".geom",
+        ["tesselationControl"] = ".tesc", ["tesselationEvaluation"] = ".tese", ["task"] = ".task", ["mesh"] = ".mesh",
+        ["rayGeneration"] = ".rgen", ["closestHit"] = ".rchit", ["anyHit"] = ".rahit", ["callable"] = ".rcall",
+        ["miss"] = ".rmiss", ["intersect"] = ".rint",
     };
+
+    public static string? StageExtension(string stage) => StageExtensions.TryGetValue(stage, out var extension) ? extension : null;
+
+    public static string? InferProgramStage(string shaderFile) =>
+        InferStage(Path.GetExtension(shaderFile).Equals(".glsl", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFileNameWithoutExtension(shaderFile) : shaderFile);
+
+    internal static string? InferStage(string shaderFile)
+    {
+        string extension = Path.GetExtension(shaderFile);
+        foreach (var pair in StageExtensions)
+        {
+            if (string.Equals(extension, pair.Value, StringComparison.OrdinalIgnoreCase)) { return pair.Key; }
+        }
+        return null;
+    }
 
     private static void RejectDuplicates(IEnumerable<ShaderVariant> variants, string catalogPath)
     {

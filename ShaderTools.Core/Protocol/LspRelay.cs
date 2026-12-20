@@ -234,7 +234,7 @@ namespace ShaderTools.Core.Protocol
                         message = RequestLifetime.Error(completed.Id, -32603, ex.Message);
                     }
                 }
-                if (completed != null && (completed.EditorRequest != null || completed.Method == "textDocument/requiredDefines") &&
+                if (completed != null && (completed.EditorRequest != null || completed.Method is "textDocument/requiredDefines" or "shaderTools/checkProgram") &&
                     message["error"] == null && completed.SnapshotGeneration != positions.DocumentGeneration)
                 {
                     message = RequestLifetime.Error(completed.Id, -32801, "Shader documents or settings changed. Refresh the view.");

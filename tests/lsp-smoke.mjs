@@ -1137,6 +1137,75 @@ async function main() {
     }
   });
 
+  await runTest("desktop program selection keeps GL_SPIRV undefined and applies variant defines", async () => {
+    if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "desktop program");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({ glsl: { targetClient: "None", spirvVersion: "None" } }));
+    const stage = path.join(dir, "bands.frag");
+    const source = "#version 460 core\n#ifdef GL_SPIRV\n#error unexpected SPIR-V\n#endif\n#if BAND_COUNT != 8\n#error wrong band count\n#endif\nvoid main() {}\n";
+    writeFileSync(stage, source);
+    const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: { BAND_COUNT: "8" }, includes: [] };
+    const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant, sources: [stage] });
+    assert.ok(!diagnostics.some(d => d.severity === 1), JSON.stringify(diagnostics));
+    assert.equal(readFileSync(stage, "utf8"), source);
+  });
+
+  await runTest("assembled shader maps an unsaved header error and clears it after undo", async () => {
+    if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "assembled program");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({ glsl: { targetClient: "None", spirvVersion: "None" } }));
+    const header = path.join(dir, "色.glsl"), stage = path.join(dir, "color.frag"), tail = path.join(dir, "tail.glsl");
+    const headerText = "// 🌊\r\nfloat shade(float x);\r\nconst float scale = 2.0;\r\n";
+    const stageText = "layout(location=0) out vec4 color;\nvoid main(){color=vec4(shade(scale));}\n#define STAGE_COMPLETE 1\n";
+    const tailText = "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\nfloat shade(float x){return x;}\n";
+    const originals = [[header, headerText], [stage, stageText], [tail, tailText]];
+    for (const [file, text] of originals) writeFileSync(file, text);
+    const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+    const check = () => connection.request("shaderTools/checkProgram", { variant, sources: [{ text: "#version 460 core" }, header, stage, tail] });
+    const edit = (version, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: uriFor(header), version }, contentChanges: [{ text }],
+    });
+    openDocument(header, "shader-tools-glsl", 1, headerText);
+    try {
+      const initial = await check();
+      assert.ok(!initial.diagnostics.some(d => d.severity === 1), JSON.stringify(initial));
+      edit(2, headerText.replace("2.0", "missingScale"));
+      const broken = await check();
+      assert.ok(broken.diagnostics.some(d => d.severity === 1 && d.file?.toLowerCase() === header.toLowerCase() &&
+        d.line === 2 && d.message.includes("missingScale")), JSON.stringify(broken));
+      edit(3, headerText);
+      const restored = await check();
+      assert.ok(!restored.diagnostics.some(d => d.severity === 1), JSON.stringify(restored));
+      for (const [file, text] of originals) assert.equal(readFileSync(file, "utf8"), text);
+    } finally {
+      closeDocument(header);
+    }
+  });
+
+  await runTest("program preamble does not shift diagnostics in an unsaved include", async () => {
+    if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "program preamble");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({
+      glsl: { targetClient: "None", spirvVersion: "None", preamble: "version.glsl" },
+    }));
+    writeFileSync(path.join(dir, "version.glsl"), "#version 460 core\n#extension GL_GOOGLE_include_directive : require\n");
+    const header = path.join(dir, "value.glsl"), stage = path.join(dir, "example.frag");
+    writeFileSync(header, "const float x = 1.0;\n");
+    writeFileSync(stage, '#include "value.glsl"\nvoid main(){float v=x;}\n');
+    openDocument(header, "shader-tools-glsl", 1, "// 🌊\nconst float x = missingValue;\n");
+    try {
+      const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", defines: {}, includes: [] };
+      const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant, sources: [stage] });
+      assert.ok(diagnostics.some(d => d.file?.toLowerCase() === header.toLowerCase() && d.line === 1 &&
+        d.message.includes("missingValue")), JSON.stringify(diagnostics));
+    } finally {
+      closeDocument(header);
+    }
+  });
+
   await runTest("a newly opened project sees existing unsaved transitive includes", async () => {
     if (options.serverOnly) throw new SkipTest("project context routing is provided by the Bridge");
     const project = path.join(temporaryRoot, "opened last");

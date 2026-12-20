@@ -29,6 +29,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private readonly ConcurrentDictionary<string, ProjectServer> owners = new ConcurrentDictionary<string, ProjectServer>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> languages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (ProjectServer server, JToken id)> callbacks = new ConcurrentDictionary<string, (ProjectServer, JToken)>();
+    private readonly object checkGate = new object();
+    private (JToken Id, CancellationTokenSource Cancellation)? programCheck;
     private long callbackId;
     private string workspace;
     private JObject? initialization;
@@ -78,6 +80,11 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             if (message["id"] != null) { Publish(RequestLifetime.Error(message["id"]!, -32002, "Initialize the shader server first.")); }
             return;
         }
+        if (method == "shaderTools/checkProgram")
+        {
+            if (message["id"] != null) { _ = ForwardAsync(message, CheckProgramAsync(message)); }
+            return;
+        }
         if (overlaysDirty && message["id"] != null && method != null && method != "shutdown")
         {
             await SyncOverlaysAsync(token).ConfigureAwait(false);
@@ -116,6 +123,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 return;
             case "shutdown":
                 shuttingDown = true;
+                lock (checkGate) { programCheck?.Cancellation.Cancel(); }
                 using (var grace = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
                     grace.CancelAfter(TimeSpan.FromSeconds(1));
@@ -124,6 +132,13 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 Publish(Result(message, JValue.CreateNull()));
                 return;
             case "$/cancelRequest":
+                lock (checkGate)
+                {
+                    if (programCheck is { } check && JToken.DeepEquals(check.Id, message.SelectToken("params.id")))
+                    {
+                        check.Cancellation.Cancel();
+                    }
+                }
                 // The relay has already replied to VS. The stock server's cancel handler can remove
                 // unrelated queued requests. Let the original result drain under its unique wire ID.
                 return;
@@ -288,7 +303,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
     }
 
-    private static async Task OpenAsync(ProjectServer server, ShaderDocumentSnapshot document, string language, CancellationToken token, bool invalidateIncluders)
+    internal static async Task OpenAsync(ProjectServer server, ShaderDocumentSnapshot document, string language, CancellationToken token, bool invalidateIncluders)
     {
         if (!server.OpenDocuments.Add(Key(document.Uri))) { return; }
         server.Dependencies.Clear();
@@ -372,7 +387,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
     }
 
-    private static async Task<HashSet<string>> DependenciesAsync(ProjectServer server, string uri, CancellationToken token)
+    internal static async Task<HashSet<string>> DependenciesAsync(ProjectServer server, string uri, CancellationToken token)
     {
         // Refreshing variant ownership and synchronizing overlays often ask for the
         // same tree. Only reuse successful replies until the next dependency change.
@@ -449,6 +464,37 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         overlaysDirty = true;
         if (!owners.IsEmpty || variantServer != null) { RetireUnused(); }
         if (changedPreamble != null) { await SyncOverlaysAsync(token).ConfigureAwait(false); }
+    }
+
+    private async Task<JObject> CheckProgramAsync(JObject request)
+    {
+        var id = request["id"]!;
+        if (request["params"] is not JObject parameters || parameters["variant"] is not JObject selected ||
+            !Uri.TryCreate((string?)selected["url"], UriKind.Absolute, out var entry) || !entry.IsFile ||
+            parameters["sources"] is not JArray sources)
+        {
+            return RequestLifetime.Error(id, -32602, "Choose a GLSL variant with a source file.");
+        }
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        lock (checkGate)
+        {
+            if (programCheck != null) { return RequestLifetime.Error(id, -32001, "Another program check is running."); }
+            programCheck = (id, cancellation);
+        }
+        try
+        {
+            cancellation.CancelAfter(TimeSpan.FromSeconds(12));
+            string root = ProjectRoot(entry.AbsoluteUri);
+            var checker = new ShaderProgramChecker(root, (JObject)Settings(root).DeepClone(), executable, job, log);
+            var snapshots = documents.CaptureOpenDocuments();
+            var token = cancellation.Token;
+            var result = await Task.Run(() => checker.CheckAsync(initialization!, entry.LocalPath, selected,
+                sources, snapshots, token), token).ConfigureAwait(false);
+            return Result(request, result);
+        }
+        catch (OperationCanceledException) { return RequestLifetime.Error(id, -32800, "Program check cancelled or timed out."); }
+        catch (Exception ex) { return RequestLifetime.Error(id, -32603, "Cannot check the shader program. " + ex.Message); }
+        finally { lock (checkGate) { programCheck = null; } }
     }
 
     private async Task<JObject> WorkspaceSymbolsAsync(JObject message)
