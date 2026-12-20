@@ -175,7 +175,11 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 languages.TryGetValue(key, out string languageId) && languageId == "glsl"
                 ? NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token))
                 : owner.RequestAsync(message, lifetime.Token);
-            _ = ForwardAsync(message, responseTask, owner, key);
+            bool localFields = method == "textDocument/definition" &&
+                languages.TryGetValue(key, out string language) && language == "glsl" &&
+                owner != variantServer && owner.Settings["defines"] is not JObject { HasValues: true } &&
+                string.IsNullOrEmpty((string?)owner.Settings.SelectToken("glsl.preamble"));
+            _ = ForwardAsync(message, responseTask, owner, key, localFields);
         }
         else
         {
@@ -465,7 +469,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         return Result(message, new JArray(symbols.Values));
     }
 
-    private async Task ForwardAsync(JObject request, Task<JObject> operation, ProjectServer? owner = null, string? document = null)
+    private async Task ForwardAsync(JObject request, Task<JObject> operation, ProjectServer? owner = null,
+        string? document = null, bool localFields = false)
     {
         try
         {
@@ -479,6 +484,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             else if (generation >= 0)
             {
                 LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, generation);
+                if (localFields) { ShaderFieldDefinition.TryResolve(request, reply, documents, generation); }
             }
             Publish(reply);
         }
