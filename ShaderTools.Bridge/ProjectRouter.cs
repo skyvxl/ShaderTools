@@ -201,12 +201,16 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                     document: key, program: program);
                 return;
             }
-            var responseTask = method == "textDocument/signatureHelp" &&
-                languages.TryGetValue(key, out string languageId) && languageId == "glsl"
-                ? NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token))
-                : owner.RequestAsync(message, lifetime.Token);
-            bool localFields = method == "textDocument/definition" &&
-                languages.TryGetValue(key, out string language) && language == "glsl" &&
+            bool glsl = languages.TryGetValue(key, out string language) && language == "glsl";
+            var responseTask = method switch
+            {
+                "textDocument/signatureHelp" when glsl =>
+                    NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token)),
+                "textDocument/definition" when glsl =>
+                    ShaderMacroDefinition.RequestAsync(message, documents, owner.RequestAsync, lifetime.Token),
+                _ => owner.RequestAsync(message, lifetime.Token)
+            };
+            bool localFields = glsl && method == "textDocument/definition" &&
                 owner != variantServer && owner.Settings["defines"] is not JObject { HasValues: true } &&
                 string.IsNullOrEmpty((string?)owner.Settings.SelectToken("glsl.preamble"));
             _ = ForwardAsync(message, responseTask, owner, key, localFields);

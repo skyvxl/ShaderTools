@@ -78,7 +78,9 @@ internal sealed class LiveShaderProgram : IDisposable
             {
                 EnsureCurrent(revision);
                 string? method = (string?)projected["method"];
-                var pending = session.RequestAsync(projected, lifetime.Token);
+                var pending = method == "textDocument/definition"
+                    ? ShaderMacroDefinition.RequestAsync(projected, documents, session.RequestAsync, lifetime.Token, program.Text)
+                    : session.RequestAsync(projected, lifetime.Token);
                 // Queue symbols alongside the first query only when a prototype is possible.
                 var index = method is "textDocument/definition" or "textDocument/hover" or "textDocument/completion"
                     ? revision.ForwardFunctions.Value : null;

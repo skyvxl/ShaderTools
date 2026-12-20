@@ -959,6 +959,46 @@ async function main() {
     );
   });
 
+  await runTest("F12 inside a GLSL macro follows a function into an unsaved program source", async () => {
+    if (options.serverOnly) throw new SkipTest("macro navigation is provided by the Bridge");
+    const file = path.join(shaderDirectory, "sample.frag");
+    const header = path.join(shaderDirectory, "encoding.glsl");
+    const declaration = "/* 色 */ vec3 encode(vec3 x) { return x; }\r\n";
+    const prefix = "#version 460 core\r\n" + declaration;
+    const body = "// 🌍 encode(x)\r\n#define SAMPLE(x) vec4(encode(x), 1.0)\r\n" +
+      "layout(location=0) out vec4 color;\r\nvoid main(){ color = SAMPLE(vec3(1.0)); }\r\n";
+    const textDocument = { uri: uriFor(file) };
+    const check = async (text, dest, expected) => {
+      const result = await connection.request("textDocument/definition", {
+        textDocument, position: positionAt(text, "encode(x),", 2),
+      });
+      const [target] = [result].flat();
+      assert.ok(target, JSON.stringify(result));
+      assert.equal(fileURLToPath(target.targetUri ?? target.uri).toLowerCase(), dest.toLowerCase());
+      const range = target.targetSelectionRange ?? target.range;
+      assert.deepEqual(range.start, positionAt(expected, "encode(vec3"));
+      assert.deepEqual(range.end, positionAt(expected, "encode(vec3", "encode".length));
+    };
+    writeFileSync(file, body);
+    writeFileSync(header, declaration);
+    openDocument(file, "shader-tools-glsl", 1, prefix + body);
+    try {
+      await check(prefix + body, file, prefix);
+      connection.notify("textDocument/didChange", { textDocument: { ...textDocument, version: 2 }, contentChanges: [{ text: body }] });
+      activeVariant = { url: textDocument.uri, shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant, sources: [{ text: "#version 460 core" }, header, file] });
+      await check(body, header, declaration);
+      const edited = "// moved\r\n\r\n" + declaration;
+      openDocument(header, "shader-tools-glsl", 1, edited);
+      try { await check(body, header, edited); }
+      finally { closeDocument(header); }
+    } finally {
+      if (activeVariant) connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(file);
+    }
+  });
+
   await runTest("goto definition opens the quoted GLSL include path", async () => {
     const response = await connection.request("textDocument/definition", {
       textDocument: { uri: uriFor(featurePath) },
