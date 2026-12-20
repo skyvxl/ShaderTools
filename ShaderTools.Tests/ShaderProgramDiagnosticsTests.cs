@@ -63,4 +63,61 @@ public sealed class ShaderProgramDiagnosticsTests
         Assert.Single(diagnostics.ForFile(Shared));
         Assert.Empty(diagnostics.ForFile(Entry));
     }
+
+    private static ShaderProgramDiagnostics Inactive(ShaderProgramText program, int first, int start, int last, int end)
+    {
+        var region = Issue(first);
+        region["severity"] = 4;
+        region["tags"] = new JArray(1);
+        region["range"]!["start"]!["character"] = start;
+        region["range"]!["end"]!["line"] = last;
+        region["range"]!["end"]!["character"] = end;
+        return new ShaderProgramDiagnostics(Entry, program, new JObject { ["items"] = new JArray(region) }, false);
+    }
+
+    private static (int, int, int, int) Range(JToken item) =>
+        ((int)item.SelectToken("range.start.line")!, (int)item.SelectToken("range.start.character")!,
+         (int)item.SelectToken("range.end.line")!, (int)item.SelectToken("range.end.character")!);
+
+    [Fact]
+    public void InactiveBranchCrossingAnExpandedIncludeFadesEachPhysicalPart()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(
+            new JObject { ["file"] = Entry, ["toLine"] = 2 }, new JObject { ["text"] = "#line 1 5\n" },
+            Shared, new JObject { ["text"] = "#line 4 1\n" }, new JObject { ["file"] = Entry, ["fromLine"] = 4 }),
+            Root, Entry).Compose(file => file == Entry
+                ? "#ifdef NORMAL_MAP\r\nuniform sampler2D normalMap;\r\n#include \"normal.glsl\"\r\nuse();\r\n#endif"
+                : "// normal\nvec3 mappedNormal(); // 🌊");
+
+        var diagnostics = Inactive(program, 0, 17, 6, 6);
+
+        Assert.Collection(diagnostics.ForFile(Entry),
+            item => Assert.Equal((0, 17, 1, 28), Range(item)),
+            item => Assert.Equal((3, 0, 3, 6), Range(item)));
+        var header = Assert.Single(diagnostics.ForFile(Shared));
+        Assert.Equal((0, 0, 1, 28), Range(header));
+        Assert.Equal(1, (int)header["tags"]![0]!);
+    }
+
+    [Fact]
+    public void EndAtNextPartColumnZeroExcludesThatPart()
+    {
+        var diagnostics = Inactive(Compose(), 1, 2, 2, 0);
+        Assert.Equal((1, 2, 1, 11), Range(Assert.Single(diagnostics.ForFile(Shared))));
+        Assert.Empty(diagnostics.ForFile(Entry));
+    }
+
+    [Fact]
+    public void RepeatedLinesAreExcludedEvenWhenOnlyOneCopyIsInactive()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry,
+            new JObject { ["file"] = Entry.ToUpperInvariant(), ["fromLine"] = 2, ["toLine"] = 2 }), Root, Entry)
+            .Compose(_ => "first\nshared\nlast");
+
+        var diagnostics = Inactive(program, 0, 1, 2, 2);
+        Assert.Collection(diagnostics.ForFile(Entry),
+            item => Assert.Equal((0, 1, 0, 5), Range(item)),
+            item => Assert.Equal((2, 0, 2, 2), Range(item)));
+        Assert.Empty(Inactive(program, 3, 0, 3, 5).ForFile(Entry));
+    }
 }

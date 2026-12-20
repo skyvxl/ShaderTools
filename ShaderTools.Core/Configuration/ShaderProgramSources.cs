@@ -286,6 +286,30 @@ public sealed class ShaderProgramText
     public bool Contains(string absoluteFilePath) =>
         origins.Any(origin => string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase));
 
+    // Subtract every other occurrence of the same source lines. One copy can be
+    // inactive while another copy in the same program is still in use.
+    internal IEnumerable<(int Line, int Count, string FilePath, int SourceLine)> UniqueSlices()
+    {
+        foreach (var part in origins)
+        {
+            int first = part.SourceLine;
+            int end = first + part.Count;
+            var overlaps = origins.Where(other => other.Line != part.Line &&
+                other.SourceLine < end && other.SourceLine + other.Count > part.SourceLine &&
+                string.Equals(other.FilePath, part.FilePath, StringComparison.OrdinalIgnoreCase));
+            foreach (var other in overlaps.OrderBy(other => other.SourceLine))
+            {
+                if (first < other.SourceLine)
+                {
+                    yield return (part.Line + first - part.SourceLine, other.SourceLine - first, part.FilePath, first);
+                }
+                first = Math.Max(first, other.SourceLine + other.Count);
+                if (first >= end) { break; }
+            }
+            if (first < end) { yield return (part.Line + first - part.SourceLine, end - first, part.FilePath, first); }
+        }
+    }
+
     internal bool HasUniqueLine(string filePath, int firstLine, int lastLine)
     {
         // A line's multiplicity changes only at the start or just after the end of a slice.
