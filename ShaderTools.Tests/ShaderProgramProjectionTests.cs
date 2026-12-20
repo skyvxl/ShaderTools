@@ -1,0 +1,153 @@
+using Newtonsoft.Json.Linq;
+using ShaderTools.Core.Configuration;
+using ShaderTools.Core.Protocol;
+using Xunit;
+
+namespace ShaderTools.Tests;
+
+public sealed class ShaderProgramProjectionTests
+{
+    private static readonly string Root = Path.Combine(Path.GetTempPath(), "Shader projections");
+    private static readonly string Entry = Path.Combine(Root, "stage.frag");
+    private static readonly string Header = Path.Combine(Root, "共同.glsl");
+    private static readonly string ProgramUri = new Uri(Path.Combine(Root, ".virtual.frag")).AbsoluteUri;
+    private static readonly string SourceUri = new Uri(Entry).AbsoluteUri;
+    private static readonly string HeaderUri = new Uri(Header).AbsoluteUri;
+
+    // Program 0 is generated, 1..2 come from the header and 3..4 come from stage lines 1..2.
+    private static readonly ShaderProgramProjection Projection = new(ShaderProgramSources.Parse(
+        new JArray(new JObject { ["text"] = "#version 460" }, Header, new JObject { ["file"] = Entry, ["fromLine"] = 2 }),
+        Root, Entry).Compose(p => p == Header ? "float value;\nfloat helper();\n" : "// omitted\nvoid main(){\n/*🌊*/ helper(); }"), ProgramUri);
+
+    private static JObject Point(int line) => new() { ["line"] = line, ["character"] = 11 };
+    private static JObject Range(int start, int? end = null) => new() { ["start"] = Point(start), ["end"] = Point(end ?? start) };
+    private static JObject Request(string method, int line = 2) => new()
+    {
+        ["id"] = 7, ["method"] = "textDocument/" + method,
+        ["params"] = new JObject { ["textDocument"] = new JObject { ["uri"] = SourceUri }, ["position"] = Point(line) }
+    };
+
+    private static JToken Restore(string method, JToken result) =>
+        Projection.RestoreReply(Request(method), new JObject { ["id"] = 7, ["result"] = result })["result"]!;
+
+    [Theory]
+    [InlineData("hover")]
+    [InlineData("signatureHelp")]
+    [InlineData("completion")]
+    [InlineData("definition")]
+    [InlineData("declaration")]
+    [InlineData("typeDefinition")]
+    [InlineData("implementation")]
+    [InlineData("references")]
+    [InlineData("documentHighlight")]
+    public void ClonesRequestsAndPreservesWireColumns(string method)
+    {
+        var request = Request(method);
+        var projected = Assert.IsType<JObject>(Projection.ProjectRequest(request));
+        Assert.Equal(ProgramUri, (string?)projected.SelectToken("params.textDocument.uri"));
+        Assert.True(JToken.DeepEquals(Point(4), projected.SelectToken("params.position")));
+        Assert.True(JToken.DeepEquals(Request(method), request));
+        Assert.Null(Projection.ProjectRequest(Request(method, 0)));
+    }
+
+    [Fact]
+    public void RejectsUnsupportedMethodsAndAmbiguousLines()
+    {
+        Assert.Null(Projection.ProjectRequest(Request("rename")));
+        Assert.Null(Projection.ProjectRequest(Request("formatting")));
+        Assert.Null(Projection.ProjectRequest(Request("diagnostic")));
+        var repeated = ShaderProgramSources.Parse(new JArray(Entry, Entry), Root, Entry).Compose(_ => "0\n1\n2");
+        var projection = new ShaderProgramProjection(repeated, ProgramUri);
+        Assert.Null(projection.ProjectRequest(Request("hover")));
+    }
+
+    [Fact]
+    public void RestoresLinkOriginAndTargetAndLeavesExternalLocationsIntact()
+    {
+        var external = new JObject { ["uri"] = HeaderUri, ["range"] = Range(21) };
+        var targets = new JArray(
+            new JObject { ["uri"] = ProgramUri, ["range"] = Range(0) },
+            new JObject { ["uri"] = ProgramUri, ["range"] = Range(2, 3) },
+            new JObject
+            {
+                ["targetUri"] = ProgramUri.Replace(":", "%3A", StringComparison.Ordinal).Replace("file%3A", "file:", StringComparison.Ordinal),
+                ["targetRange"] = Range(1, 2), ["targetSelectionRange"] = Range(2), ["originSelectionRange"] = Range(4)
+            },
+            external.DeepClone());
+        var result = Assert.IsType<JArray>(Restore("definition", targets));
+        Assert.Equal(2, result.Count);
+        Assert.Equal(HeaderUri, (string?)result[0]["targetUri"]);
+        Assert.True(JToken.DeepEquals(Range(0, 1), result[0]["targetRange"]));
+        Assert.True(JToken.DeepEquals(Range(1), result[0]["targetSelectionRange"]));
+        Assert.True(JToken.DeepEquals(Range(2), result[0]["originSelectionRange"]));
+        Assert.True(JToken.DeepEquals(external, result[1]));
+        Assert.Equal(JTokenType.Null, Restore("definition", new JObject { ["uri"] = ProgramUri, ["range"] = Range(0) }).Type);
+    }
+
+    [Fact]
+    public void ReferencesCrossFilesWhileHighlightsStayLocal()
+    {
+        JArray Locations() => new(Enumerable.Range(0, 5).Select(i => new JObject { ["uri"] = ProgramUri, ["range"] = Range(i) }));
+        var references = Assert.IsType<JArray>(Restore("references", Locations()));
+        Assert.Equal(new[] { HeaderUri, HeaderUri, SourceUri, SourceUri }, references.Select(x => (string?)x["uri"]));
+        var highlights = Assert.IsType<JArray>(Restore("documentHighlight",
+            new JArray(Enumerable.Range(0, 5).Select(i => new JObject { ["range"] = Range(i) }))));
+        Assert.Equal(2, highlights.Count);
+        Assert.True(JToken.DeepEquals(Range(1), highlights[0]["range"]));
+        Assert.True(JToken.DeepEquals(Range(2), highlights[1]["range"]));
+    }
+
+    [Fact]
+    public void RestoresHoverAndPreservesSignatureParameterOffsetsAndErrors()
+    {
+        var hover = Restore("hover", new JObject { ["contents"] = new JObject { ["value"] = "helper\n\nDefined in this file, line 3\n" }, ["range"] = Range(4) });
+        Assert.True(JToken.DeepEquals(Range(2), hover["range"]));
+        Assert.Equal("helper\n\nDefined in 共同.glsl, line 2\n", (string?)hover.SelectToken("contents.value"));
+        var signature = JObject.Parse("""{"signatures":[{"parameters":[{"label":[3,9]}]}]}""");
+        Assert.True(JToken.DeepEquals(signature, Restore("signatureHelp", signature.DeepClone())));
+        var error = JObject.Parse("""{"id":7,"error":{"code":-32800,"message":"Cancelled"}}""");
+        Assert.True(JToken.DeepEquals(error, Projection.RestoreReply(Request("completion"), (JObject)error.DeepClone())));
+    }
+
+    [Fact]
+    public void DropsCompletionsThatEditAnotherPartOfTheSameFileOrReferToTheVirtualDocument()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(
+            new JObject { ["file"] = Entry, ["toLine"] = 1 },
+            new JObject { ["file"] = Entry, ["fromLine"] = 2 }), Root, Entry).Compose(_ => "x\ny\nz");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        var items = new JArray(
+            new JObject { ["label"] = "visible" },
+            new JObject { ["label"] = "opaque", ["data"] = new JObject { ["uri"] = ProgramUri } },
+            new JObject { ["label"] = "other", ["additionalTextEdits"] = new JArray(new JObject { ["range"] = Range(0) }) });
+        var result = projection.RestoreReply(Request("completion"), new JObject { ["result"] = items });
+        Assert.Equal("visible", (string?)Assert.Single((JArray)result["result"]!)["label"]);
+    }
+
+    [Fact]
+    public void MapsCompletionDefaultsAndRejectsCrossFileOrGeneratedEdits()
+    {
+        JObject Edit(int line) => new() { ["range"] = Range(line), ["newText"] = "helper" };
+        var completion = new JObject
+        {
+            ["itemDefaults"] = new JObject { ["editRange"] = Range(4) },
+            ["items"] = new JArray(
+                new JObject { ["label"] = "default" },
+                new JObject { ["label"] = "generated", ["textEdit"] = Edit(0) },
+                new JObject { ["label"] = "cross", ["textEdit"] = Edit(4), ["additionalTextEdits"] = new JArray(Edit(1)) },
+                new JObject
+                {
+                    ["label"] = "helper", ["textEdit"] = new JObject { ["insert"] = Range(4), ["replace"] = Range(4), ["newText"] = "helper" },
+                    ["additionalTextEdits"] = new JArray(Edit(3)), ["documentation"] = "helper\n.virtual.frag:2:8\n"
+                })
+        };
+        var result = Restore("completion", completion);
+        Assert.True(JToken.DeepEquals(Range(2), result.SelectToken("itemDefaults.editRange")));
+        var items = Assert.IsType<JArray>(result["items"]);
+        Assert.Equal(2, items.Count);
+        Assert.True(JToken.DeepEquals(Range(2), items[1].SelectToken("textEdit.insert")));
+        Assert.True(JToken.DeepEquals(Range(2), items[1].SelectToken("textEdit.replace")));
+        Assert.True(JToken.DeepEquals(Range(1), items[1].SelectToken("additionalTextEdits[0].range")));
+        Assert.Equal("helper\n共同.glsl:1:8\n", (string?)items[1]["documentation"]);
+    }
+}
