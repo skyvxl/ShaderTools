@@ -392,10 +392,12 @@ namespace ShaderTools.Core.Protocol
                 try { await send(writeToken).ConfigureAwait(false); }
                 finally { _=writer.Release(); }
             }, token);
-            Task deadline = Task.Delay(timeout, token);
-            if (await Task.WhenAny(write, deadline).ConfigureAwait(false) != write)
+            Task deadline = Task.Delay(timeout, writeToken);
+            Task completed = await Task.WhenAny(write, deadline).ConfigureAwait(false);
+            // Cancel the losing operation so completed writes leave no live deadline timers.
+            writeCancellation.Cancel();
+            if (completed != write)
             {
-                writeCancellation.Cancel();
                 Observe(write);
                 token.ThrowIfCancellationRequested();
                 RecoveryRequired = true;

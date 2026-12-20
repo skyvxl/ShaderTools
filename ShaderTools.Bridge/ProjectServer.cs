@@ -5,6 +5,7 @@ using ShaderTools.Core.Protocol;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -32,7 +33,8 @@ internal sealed class ProjectServer : IDisposable
     private int disposed;
 
     public ProjectServer(string root, JObject settings, string server, string? formatDirectory, ProcessJob job,
-        Func<ProjectServer, JObject, Task> publish, Action<ProjectServer, Exception> failed, Action<string> log)
+        Func<ProjectServer, JObject, Task> publish, Action<ProjectServer, Exception> failed, Action<string> log,
+        bool glslOnly = false)
     {
         Root = root;
         Settings = settings;
@@ -47,9 +49,10 @@ internal sealed class ProjectServer : IDisposable
         // Stock interprets an empty path as its working directory.
         if (wireSettings["glsl"] is JObject glsl && (string?)glsl["preamble"] == "") { glsl.Remove("preamble"); }
         adapter = new ProtocolAdapter(root, _ => wireSettings);
+        string languages = glslOnly ? "--glsl" : "--glsl --hlsl --wgsl";
         ProcessStartInfo start = new ProcessStartInfo(server)
         {
-            Arguments = "--stdio --glsl --hlsl --wgsl --config " + WindowsCommandLine.Quote(wireSettings.ToString(Formatting.None)) +
+            Arguments = "--stdio " + languages + " --config " + WindowsCommandLine.Quote(wireSettings.ToString(Formatting.None)) +
                 " --cwd " + WindowsCommandLine.Quote(root),
             WorkingDirectory = Path.GetDirectoryName(server)!,
             UseShellExecute = false, CreateNoWindow = true,
@@ -118,7 +121,12 @@ internal sealed class ProjectServer : IDisposable
             await WriteAsync(request, linked.Token).ConfigureAwait(false);
             return protocol.FromServer((string?)request["method"], await reply.Task.ConfigureAwait(false));
         }
-        finally { pending.TryRemove(id, out _); }
+        finally
+        {
+            pending.TryRemove(id, out _);
+            // Only the pending task is needed to pace edits. Release the reply tree when it completes.
+            _ = Interlocked.CompareExchange(ref latestRequest, Task.CompletedTask, reply.Task);
+        }
     }
 
     public async Task WriteAsync(JObject message, CancellationToken token, string? responseTo = null)
@@ -204,6 +212,11 @@ internal sealed class ProjectServer : IDisposable
         stopped.Cancel();
         try { if (!process.HasExited) { process.Kill(); } }
         catch (InvalidOperationException) { }
+        catch (Win32Exception ex)
+        {
+            // Idle checks expire on a timer. The process can exit between HasExited and Kill.
+            log($"Cannot stop shader compiler {processId}: {ex.Message}");
+        }
         finally { process.Dispose(); }
     }
 }
