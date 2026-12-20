@@ -88,11 +88,17 @@ If your engine joins files before compiling, list them in order in `.shader-vari
 
 Each part starts on a new line. `fromLine` and `toLine` count from 1 and include both ends. For a plain `.glsl` file, set `stage` explicitly.
 
+Line ranges follow edits while the file is open. If you save changes that move a range, update the catalog before reopening the file.
+
 In **Shader Explorer > Variants**, double-click a program or choose **Activate**. Diagnostics, completions, hover and Go to Definition use the assembled shader. You can keep up to eight programs active. Choosing another variant of the same entry file replaces only that variant.
 
 Each entry file uses its own defines. A shared source uses the most recently activated program that contains it. Activate a program again to give it priority. **Deactivate** stops the selected program. **Automatic** clears all programs. Selecting a variant without `sources` also ends multi-program editing.
 
+If a program uses the same lines more than once, select a copy under **Repeated sources** and click **Activate**. Part numbers start at 1 and include generated text. To set a default in the catalog, use `{ "file": "common.glsl", "preferred": true }` for one copy. The compiler still checks every copy.
+
 **Check program** runs a single check without changing the active program. Double-click a diagnostic to open its source. Both modes use unsaved edits in open shader buffers. Save changes to files that Visual Studio opens as plain text before checking.
+
+If several `#line` directives assign the same number, **Check program** can list several locations under one error. Double-click a location to open it.
 
 ### Try an inactive branch
 

@@ -23,6 +23,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private readonly TextBlock active = new TextBlock { Text = "Automatic shader context", FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8) };
         private readonly TreeView variants = new TreeView { Margin = new Thickness(8) };
         private readonly TreeViewItem otherPrograms = new TreeViewItem { Header = "Other active programs", IsExpanded = true };
+        private readonly StackPanel partChoices = new StackPanel { Margin = new Thickness(12, 0, 12, 4), Visibility = Visibility.Collapsed };
         private readonly TreeView symbols = new TreeView { Margin = new Thickness(8) };
         private readonly TextBlock detail = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 52, Margin = new Thickness(12, 4, 12, 8), Opacity = 0.85 };
         private readonly TextBlock notice = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12) };
@@ -37,6 +38,8 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private Button deactivateButton;
         private CancellationTokenSource programCheck;
         private ShaderVariant selected;
+        private ShaderVariant displayedProgram;
+        private ShaderVariant pendingProgram;
         private string catalogPath;
         private string catalogRoot;
         private WorkspaceMonitor workspaceMonitor;
@@ -54,6 +57,7 @@ namespace ShaderTools.VisualStudio.ToolWindows
             UseShellStyle(typeof(TreeView), VsResourceKeys.ThemedDialogTreeViewStyleKey);
             UseShellStyle(typeof(TreeViewItem), VsResourceKeys.ThemedDialogTreeViewItemStyleKey);
             UseShellStyle(typeof(TextBox), VsResourceKeys.ThemedDialogTextBoxStyleKey);
+            UseShellStyle(typeof(ComboBox), VsResourceKeys.ThemedDialogComboBoxStyleKey);
             DockPanel root = new DockPanel();
             StackPanel heading = new StackPanel();
             _=heading.Children.Add(new TextBlock { Text = "SHADER TOOLS", FontSize = 11, FontWeight = FontWeights.Bold, Margin = new Thickness(12, 12, 12, 0), Opacity = 0.7 });
@@ -155,12 +159,24 @@ namespace ShaderTools.VisualStudio.ToolWindows
             results.RowDefinitions.Add(new RowDefinition());
             results.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             results.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            results.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             _=results.Children.Add(variants);
-            Grid.SetRow(programSummary, 1);
+            var choices = new ScrollViewer
+            {
+                Content = partChoices, MaxHeight = 120, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false
+            };
+            Grid.SetRow(choices, 1);
+            _=results.Children.Add(choices);
+            Grid.SetRow(programSummary, 2);
             _=results.Children.Add(programSummary);
-            Grid.SetRow(programDiagnostics, 2);
+            Grid.SetRow(programDiagnostics, 3);
             _=results.Children.Add(programDiagnostics);
-            results.SizeChanged += (_, e) => programDiagnostics.MaxHeight = Math.Min(160, e.NewSize.Height * 0.45);
+            results.SizeChanged += (_, e) =>
+            {
+                choices.MaxHeight = Math.Min(120, e.NewSize.Height * 0.4);
+                programDiagnostics.MaxHeight = Math.Min(160, e.NewSize.Height * 0.45);
+            };
             _=panel.Children.Add(results);
             return panel;
         }
@@ -330,8 +346,15 @@ namespace ShaderTools.VisualStudio.ToolWindows
             // Keep programs from other catalogs accessible when switching nested projects.
             foreach (TreeViewItem item in otherPrograms.Items.Cast<TreeViewItem>().ToArray())
             {
-                if (!missing.Contains((ShaderVariant)item.Tag)) { otherPrograms.Items.Remove(item); }
-                else { Mark(item); }
+                var previous = (ShaderVariant)item.Tag;
+                var current = missing.FirstOrDefault(previous.IsSameProgram);
+                if (current == null) { otherPrograms.Items.Remove(item); }
+                else
+                {
+                    item.Tag = current;
+                    if (item.IsSelected) { selected = current; }
+                    Mark(item);
+                }
             }
             foreach (var program in missing.ToArray())
             {
@@ -426,7 +449,48 @@ namespace ShaderTools.VisualStudio.ToolWindows
 
         private Task ActivateSelectedAsync()
         {
-            return selected == null ? Task.CompletedTask : ActivateAsync(selected);
+            return selected == null ? Task.CompletedTask : ActivateAsync(pendingProgram ?? selected);
+        }
+
+        private void UpdatePartChoices(ShaderVariant program)
+        {
+            if (displayedProgram == program) { return; }
+            displayedProgram = program;
+            pendingProgram = null;
+            partChoices.Children.Clear();
+            partChoices.Visibility = Visibility.Collapsed;
+            if (program?.Sources == null || program.Sources.RepeatedParts.Count == 0) { return; }
+
+            pendingProgram = program;
+            partChoices.Visibility = Visibility.Visible;
+            var heading = new TextBlock { Text = "Repeated sources · choose a part, then Activate", TextWrapping = TextWrapping.Wrap };
+            heading.SetResourceReference(TextBlock.ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            _=partChoices.Children.Add(heading);
+            foreach (var group in program.Sources.RepeatedParts.GroupBy(part => part.FilePath, StringComparer.OrdinalIgnoreCase))
+            {
+                string path = group.Key;
+                string file = Path.GetFileName(path);
+                var picker = new ComboBox { Margin = new Thickness(0, 4, 0, 0), ToolTip = path };
+                System.Windows.Automation.AutomationProperties.SetName(picker, "Editing context for " + file);
+                _=picker.Items.Add(new ComboBoxItem { Content = file + " · Automatic" });
+                picker.SelectedIndex = 0;
+                foreach (var part in group)
+                {
+                    string lines = part.ToLine is int end ? $"lines {part.FromLine}–{end}" :
+                        part.FromLine == 1 ? "whole file" : $"from line {part.FromLine}";
+                    var item = new ComboBoxItem { Content = $"Part {part.Index + 1} · {file} · {lines}", Tag = part.Index };
+                    _=picker.Items.Add(item);
+                    if (part.Preferred) { picker.SelectedItem = item; }
+                }
+                picker.SelectionChanged += (_, __) =>
+                {
+                    if (displayedProgram == program && picker.SelectedItem is ComboBoxItem item)
+                    {
+                        pendingProgram = pendingProgram.WithPreferredPart(path, item.Tag as int?);
+                    }
+                };
+                _=partChoices.Children.Add(picker);
+            }
         }
 
         private async Task DeactivateSelectedAsync()
@@ -476,7 +540,9 @@ namespace ShaderTools.VisualStudio.ToolWindows
         private void UpdateProgramButtons()
         {
             var selection = ShaderLanguageClient.Instance?.Selection;
-            bool running = selected?.Sources != null && selection?.IsProgramActive(selected) == true;
+            var current = selected?.Sources == null ? null : selection?.Programs.FirstOrDefault(selected.IsSameProgram);
+            UpdatePartChoices(current ?? selected);
+            bool running = current != null;
             deactivateButton.IsEnabled = running;
             activateButton.IsEnabled = selected != null;
             activateButton.ToolTip = selected?.Sources == null ?
@@ -580,12 +646,29 @@ namespace ShaderTools.VisualStudio.ToolWindows
                     programLine >= 0 && programLine < int.MaxValue ? "Program line " + (programLine + 1) : "Program";
                 string message = ((string)diagnostic["message"] ?? "").Trim();
                 string text = (severity == 1 ? "Error" : "Warning") + " · " + location + " · " + message;
-                _=programDiagnostics.Items.Add(new TreeViewItem
+                var row = new TreeViewItem
                 {
                     Header = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
                     ToolTip = mapped ? file + ":" + (line + 1) + Environment.NewLine + message : text,
                     Tag = mapped ? (object)(file, line.Value) : null,
-                });
+                };
+                if (diagnostic["candidates"] is JArray candidates)
+                {
+                    row.ToolTip = "Several source lines have this compiler line number. Double-click a location to open it.";
+                    foreach (var candidate in candidates.OfType<JObject>())
+                    {
+                        if (candidate.Value<string>("file") is not string path || (int?)candidate["line"] is not int number ||
+                            number < 0 || !Uri.TryCreate(path, UriKind.Absolute, out var source) || !source.IsFile) { continue; }
+                        _=row.Items.Add(new TreeViewItem
+                        {
+                            Header = Path.GetFileName(path) + ":" + (number + 1),
+                            ToolTip = path,
+                            Tag = (path, number)
+                        });
+                    }
+                    row.IsExpanded = true;
+                }
+                _=programDiagnostics.Items.Add(row);
             }
 
             programSummary.Text = $"{errors} {(errors == 1 ? "error" : "errors")} · {warnings} {(warnings == 1 ? "warning" : "warnings")}";
