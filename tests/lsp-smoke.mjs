@@ -1173,13 +1173,14 @@ async function main() {
     writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({ glsl: { targetClient: "None", spirvVersion: "None" } }));
     const header = path.join(dir, "色.glsl"), tail = path.join(dir, "tail.glsl");
     const headerText = "#if LIGHT_MODE == 1\r\nconst float scale = 2.0;\r\n#else\r\nconst float scale = 3.0;\r\n#endif\r\n" +
-      "/* 🧭 */ float shadeShared(float x) { return x * scale; }\r\n";
+      "/* 🧭 */ float shadeShared(float x) { return x * scale; }\r\nfloat adjust(float x);\r\n";
     writeFileSync(header, headerText);
-    writeFileSync(tail, "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\n");
+    const implementation = "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\nfloat adjust(float x) { return x; }\n";
+    writeFileSync(tail, implementation);
     const stages = [1, 2].map(mode => {
       const file = path.join(dir, `lighting${mode}.frag`);
       const text = `#if LIGHT_MODE != ${mode}\n#error wrong program\n#endif\n` +
-        "layout(location=0) out vec4 color;\nvoid main(){ /* 🌊 */ float v = shadeShared(1.0); color=vec4(v); }\n#define STAGE_COMPLETE 1\n";
+        "layout(location=0) out vec4 color;\nvoid main(){ /* 🌊 */ float v = shadeShared(1.0); color=vec4(adjust(v)); }\n#define STAGE_COMPLETE 1\n";
       writeFileSync(file, text);
       openDocument(file, "shader-tools-glsl", 1, text);
       return { file, text, mode };
@@ -1218,6 +1219,12 @@ async function main() {
         textDocument, position: positionAt(first.text, "shadeShared"), context: { triggerKind: 1 },
       })).some(item => item.label === "shadeShared");
       assert.equal(await hasSharedCompletion(), true, "missing shared function completion");
+      const call = { textDocument, position: positionAt(first.text, "adjust(v)", 2) };
+      const forward = await connection.request("textDocument/definition", call);
+      const body = [forward].flat().find(d => d && fileURLToPath(d.targetUri ?? d.uri).toLowerCase() === tail.toLowerCase());
+      assert.ok(body, JSON.stringify(forward));
+      assert.deepEqual((body.targetSelectionRange ?? body.range).start, positionAt(implementation, "adjust"));
+      assert.match(JSON.stringify(await connection.request("textDocument/hover", call)), /float adjust/);
 
       const marker = connection.marker();
       edit(2, headerText.replace("2.0", "missingScale"));
@@ -1239,7 +1246,7 @@ async function main() {
       const changed = () => connection.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriFor(tail), type: 2 }] });
       changed();
       assert.ok((await errors(tail)).some(d => d.message.includes("updated tail")));
-      writeFileSync(tail, "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\n");
+      writeFileSync(tail, implementation);
       changed();
       assert.deepEqual(await errors(tail), []);
       activeVariant = null;
