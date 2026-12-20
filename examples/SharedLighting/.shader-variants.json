@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Day",
+    "file": "day.frag",
+    "entryPoint": "main",
+    "stage": "fragment",
+    "defines": { "NIGHT": "0" },
+    "sources": [
+      { "text": "#version 460 core" },
+      "lighting.glsl",
+      { "file": "day.frag", "fromLine": 4 }
+    ]
+  },
+  {
+    "name": "Night",
+    "file": "night.frag",
+    "entryPoint": "main",
+    "stage": "fragment",
+    "defines": { "NIGHT": "1" },
+    "sources": [
+      { "text": "#version 460 core" },
+      "lighting.glsl",
+      { "file": "night.frag", "fromLine": 4 }
+    ]
+  }
+]

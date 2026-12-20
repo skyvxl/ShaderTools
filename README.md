@@ -10,6 +10,7 @@ Shader Tools is a Visual Studio extension for editing GLSL and HLSL shaders. WGS
 - Lists functions and types in the navigation bar.
 - Shows the include tree and lets you search symbols in Shader Explorer.
 - Dims inactive branches and lets you try shader variants without changing project files.
+- Checks GLSL programs assembled from several files and maps errors back to the source.
 - Formats shaders with clang-format on demand or on save.
 
 ## Install
@@ -68,6 +69,8 @@ In **Shader Explorer > Variants**, choose **Refresh** after editing the catalog,
 
 ### GLSL programs built from several files
 
+Try [SharedLighting](examples/SharedLighting) to see two active programs use the same file with different defines.
+
 If your engine joins files before compiling, list them in order in `.shader-variants.json`. This example supplies the version, skips the first line of `lighting.frag` and appends the implementation after `main`.
 
 ```json
@@ -93,6 +96,8 @@ Line ranges follow edits while the file is open. If you save changes that move a
 In **Shader Explorer > Variants**, double-click a program or choose **Activate**. Diagnostics, completions, hover and Go to Definition use the assembled shader. You can keep up to eight programs active. Choosing another variant of the same entry file replaces only that variant.
 
 Each entry file uses its own defines. A shared source uses the most recently activated program that contains it. Activate a program again to give it priority. **Deactivate** stops the selected program. **Automatic** clears all programs. Selecting a variant without `sources` also ends multi-program editing.
+
+Files reached only through `#include` keep their own editor context when opened separately. **Check program** still checks those headers with the program's defines.
 
 If a program uses the same lines more than once, select a copy under **Repeated sources** and click **Activate**. Part numbers start at 1 and include generated text. To set a default in the catalog, use `{ "file": "common.glsl", "preferred": true }` for one copy. The compiler still checks every copy.
 
