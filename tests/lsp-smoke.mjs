@@ -1476,6 +1476,86 @@ async function main() {
     }
   });
 
+  await runTest("editing either side of an expanded include moves live and one-shot source ranges", async () => {
+    if (options.serverOnly) throw new SkipTest("source mapping is provided by the Bridge");
+    const dir = path.join(temporaryRoot, "tracked slices");
+    mkdirSync(dir);
+    const stage = path.join(dir, "stage.frag"), header = path.join(dir, "color.glsl");
+    const text = ["#version 460 core", "float base = 1.0;", '#include "color.glsl"', "void main(){", "  float n = shade(base);", "}"].join("\r\n");
+    writeFileSync(stage, text);
+    writeFileSync(header, "float shade(float x){return x;}");
+    const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+    const sources = [{ file: stage, toLine: 2 }, header, { file: stage, fromLine: 4, toLine: 6 }];
+    const edit = (version, contentChanges) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: variant.url, version }, contentChanges,
+    });
+    const errors = async () => (await pullDiagnostics(stage)).filter(d => d.severity === 1);
+    openDocument(stage, "shader-tools-glsl", 1, text);
+    try {
+      activeVariant = variant;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: variant, sources });
+      assert.deepEqual(await errors(), []);
+      const start = { line: 2, character: 0 };
+      edit(2, [{ range: { start, end: start }, text: "// ☀\r\n" }]);
+      assert.deepEqual(await errors(), []);
+      const edited = text.replace("#include", "// ☀\r\n#include").replace("float n", "// 🌊\r\n  float n").replace("shade(base)", "shade(missingValue)");
+      edit(3, [{ text: edited }]);
+      const line = positionAt(edited, "missingValue").line;
+      const live = await errors();
+      assert.ok(live.some(d => d.range.start.line === line && d.message.includes("missingValue")), JSON.stringify(live));
+      const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant, sources });
+      assert.ok(diagnostics.some(d => d.file?.toLowerCase() === stage.toLowerCase() && d.line === line &&
+        d.message.includes("missingValue")), JSON.stringify(diagnostics));
+      edit(4, [{ text }]);
+      assert.deepEqual(await errors(), []);
+      assert.equal(readFileSync(stage, "utf8"), text);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      closeDocument(stage);
+    }
+  });
+
+  await runTest("selecting a repeated GLSL source changes the definition context without editing the shared file", async () => {
+    if (options.serverOnly) throw new SkipTest("program selection is provided by the Bridge");
+    const dir = path.join(temporaryRoot, "repeated slices");
+    mkdirSync(dir);
+    const stage = path.join(dir, "stage.frag"), shared = path.join(dir, "body.glsl");
+    const text = ["#version 460 core", "float first(float inputValue) { float value=1.0;", "}",
+      "float second(float inputValue) { float value=2.0;", "}", "void main(){}"].join("\n");
+    const body = "return /* 🌿 */ value + inputValue;";
+    writeFileSync(stage, text);
+    writeFileSync(shared, body);
+    const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+    openDocument(stage, "shader-tools-glsl", 1, text);
+    openDocument(shared, "shader-tools-glsl", 1, body);
+    try {
+      activeVariant = variant;
+      for (const index of [1, 3, 1]) {
+        const selected = { file: shared, preferred: true };
+        const sources = [{ file: stage, toLine: 2 }, index === 1 ? selected : shared, { file: stage, fromLine: 3, toLine: 4 },
+          index === 3 ? selected : shared, { file: stage, fromLine: 5 }];
+        connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: variant, sources });
+        assert.deepEqual((await pullDiagnostics(stage)).filter(d => d.severity === 1), []);
+        for (const name of ["value", "inputValue"]) {
+          const definition = await connection.request("textDocument/definition", {
+            textDocument: { uri: uriFor(shared) }, position: positionAt(body, name, 1),
+          });
+          const [target] = [definition].flat();
+          assert.ok(target, name + " missing in part " + index);
+          assert.equal(fileURLToPath(target.targetUri ?? target.uri).toLowerCase(), stage.toLowerCase());
+          assert.deepEqual((target.targetSelectionRange ?? target.range).start, { line: index, character: text.split("\n")[index].indexOf(name) });
+        }
+      }
+      assert.equal(readFileSync(shared, "utf8"), body);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      closeDocument(shared);
+      closeDocument(stage);
+    }
+  });
+
   await runTest("numeric #line source IDs map errors back to physical slices", async () => {
     if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
     const dir = path.join(temporaryRoot, "program lines");
@@ -1488,6 +1568,42 @@ async function main() {
     });
     assert.ok(diagnostics.some(d => d.file?.toLowerCase() === stage.toLowerCase() && d.line === 2 &&
       d.message.includes("missingInput")), JSON.stringify(diagnostics));
+  });
+
+  await runTest("macro #line, observable line values and conflicting source IDs keep safe diagnostic locations", async () => {
+    if (options.serverOnly) throw new SkipTest("line mapping is provided by the Bridge");
+    const dir = path.join(temporaryRoot, "logical lines");
+    mkdirSync(dir);
+    const file = path.join(dir, "main.frag"), header = path.join(dir, "header.glsl");
+    const variant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+    const sources = [file];
+    const text = "#version 460 core\n#define DEST 444\n#line /* label */ DEST 9\nvoid main(){float v=missingValue;}";
+    writeFileSync(file, text);
+    writeFileSync(header, "#line 4 9\nfloat z=badHeader;\n");
+    openDocument(file, "shader-tools-glsl", 1, text);
+    const check = () => connection.request("shaderTools/checkProgram", { variant, sources });
+    const edit = (version, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: variant.url, version }, contentChanges: [{ text }],
+    });
+    try {
+      activeVariant = variant;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: variant, sources });
+      const live = await pullDiagnostics(file);
+      assert.ok(live.some(d => d.range.start.line === 3 && d.message.includes("missingValue")), JSON.stringify(live));
+      edit(2, "#version 460 core\n#line 80 7\n#if __LINE__ != 80\n#error wrong_branch\n#endif\nvoid main(){float v=missingValue;}");
+      const result = await check();
+      assert.ok(result.diagnostics.some(d => d.line === 5 && d.message.includes("missingValue")), JSON.stringify(result));
+      assert.ok(!result.diagnostics.some(d => d.message.includes("wrong_branch")));
+      edit(3, '#version 460 core\n#extension GL_GOOGLE_include_directive: require\n#include "header.glsl"\nvoid main(){float v=missingValue;}');
+      const conflict = await check();
+      const issue = conflict.diagnostics.find(d => d.message.includes("badHeader"));
+      assert.ok(issue && issue.file == null, JSON.stringify(conflict));
+      assert.deepEqual(issue.candidates.map(c => [path.basename(c.file), c.line]), [["main.frag", 3], ["header.glsl", 1]]);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      closeDocument(file);
+    }
   });
 
   await runTest("program preamble does not shift diagnostics in an unsaved include", async () => {
