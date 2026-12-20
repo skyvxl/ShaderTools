@@ -208,8 +208,15 @@ internal sealed class ShaderCallSyntax
                 var f = stack.Pop(); stack.Push((f.Delimiter, f.Name, f.Commas + 1));
             }
         }
-        if (stack.Count == 0 || stack.Peek().Name == null || stack.Count(f => f.Name != null) < 2) { return null; }
+        if (stack.Count == 0 || stack.Peek().Name == null) { return null; }
         var current = stack.Peek();
+        // shader-sense can miss even a top-level call after a multibyte comment on its line.
+        if (stack.Count(f => f.Name != null) == 1)
+        {
+            int p = current.Name!.Start - 1;
+            while (p >= 0 && text[p] != '\n' && text[p] <= 127) { p--; }
+            if (p < 0 || text[p] == '\n') { return null; }
+        }
         return (current.Name!.Text, current.Name.Start, current.Commas, false);
     }
 

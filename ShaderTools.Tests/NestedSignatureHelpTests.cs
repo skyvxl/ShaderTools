@@ -126,6 +126,23 @@ public class NestedSignatureHelpTests
         Assert.Equal("genType cos(genType angle)", (string?)result.SelectToken("result.signatures[0].label"));
     }
 
+    [Theory]
+    [InlineData("/* цвет */ ")]
+    [InlineData("/* 🎨 */ ")]
+    public async Task MissingTopLevelSignatureAfterUnicodeUsesHover(string prefix)
+    {
+        string source = prefix + "paint(1, ";
+        var request = AtCaret(source + "|", out var docs);
+        var result = await NestedSignatureHelp.RequestAsync(request, docs, query =>
+        {
+            if ((string?)query["method"] != "textDocument/hover") { return Task.FromResult(JObject.Parse("{id:1,result:null}")); }
+            Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(prefix), (int?)query.SelectToken("params.position.character"));
+            return Task.FromResult(JObject.Parse("{result:{contents:{value:'```glsl\\nvec4 paint(int id, vec3 color)\\n```'}}}"));
+        });
+        Assert.Equal("vec4 paint(int id, vec3 color)", (string?)result.SelectToken("result.signatures[0].label"));
+        Assert.Equal(1, (int?)result.SelectToken("result.activeParameter"));
+    }
+
     [Fact]
     public async Task KeepsCorrectOverloadsEvenWhenHoverFails()
     {
