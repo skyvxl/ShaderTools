@@ -1184,6 +1184,20 @@ async function main() {
     }
   });
 
+  await runTest("numeric #line source IDs map errors back to physical slices", async () => {
+    if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "program lines");
+    mkdirSync(dir);
+    const stage = path.join(dir, "composed.frag");
+    writeFileSync(stage, "// skipped\nvoid main(){\n float v = missingInput;\n}\n");
+    const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {}, includes: [] };
+    const { diagnostics } = await connection.request("shaderTools/checkProgram", {
+      variant, sources: [{ text: "#version 460 core\n#line 40 2" }, { file: stage, fromLine: 2 }],
+    });
+    assert.ok(diagnostics.some(d => d.file?.toLowerCase() === stage.toLowerCase() && d.line === 2 &&
+      d.message.includes("missingInput")), JSON.stringify(diagnostics));
+  });
+
   await runTest("program preamble does not shift diagnostics in an unsaved include", async () => {
     if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
     const dir = path.join(temporaryRoot, "program preamble");

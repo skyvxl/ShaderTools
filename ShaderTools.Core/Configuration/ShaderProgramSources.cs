@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ShaderTools.Core.Configuration;
 
@@ -252,6 +253,31 @@ public sealed class ShaderProgramText
 
     /// <summary>Compiler diagnostics may use logical lines even though TryMap uses physical lines.</summary>
     public bool HasLineDirectives { get; }
+
+    /// <summary>A second diagnostic pass can recover physical positions when the server omits #line source IDs.</summary>
+    public string? PhysicalLineProbe()
+    {
+        if (!HasLineDirectives || Text.Contains("__LINE__") || Text.Contains("__FILE__") || Text.Contains("##")) { return null; }
+        var masked = Text.ToCharArray();
+        int cursor = 0, line = 0;
+        foreach (var directive in ShaderDirectives.Read(Text))
+        {
+            if (directive.Name == "include") { return null; }
+            if (directive.Name != "line") { continue; }
+            if (directive.Line != directive.End.Line) { return null; }
+            while (line < directive.Line)
+            {
+                char ch = Text[cursor++];
+                if (ch != '\n' && ch != '\r') { continue; }
+                if (ch == '\r' && cursor < Text.Length && Text[cursor] == '\n') { cursor++; }
+                line++;
+            }
+            string original = Text.Substring(cursor, directive.End.Character);
+            if (!Regex.IsMatch(original, @"^[ \t]*#[ \t]*line[ \t]+[0-9]+(?:[ \t]+[0-9]+)?[ \t]*(?://.*)?$")) { return null; }
+            for (int i = 0; i < original.Length; i++) { masked[cursor + i] = ' '; }
+        }
+        return new string(masked);
+    }
 
     /// <summary>Maps a physical line. UTF-16 columns are unchanged for the mapped source line.</summary>
     public bool TryMap(int zeroBasedLine, out string filePath, out int sourceLine)

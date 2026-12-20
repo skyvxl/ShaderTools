@@ -12,6 +12,28 @@ public sealed class ShaderProgramSourcesTests
     private static readonly string Tail = Path.Combine(Root, "local.glsl");
 
     [Fact]
+    public void PhysicalProbePreservesOriginalSnapshotAndLineBoundaries()
+    {
+        const string text = "#version 460\r\n #line 100 8\r\n// 🌊\n#line 1\nint x;";
+        var program = ShaderProgramSources.Parse(new JArray(Entry), Root, Entry).Compose(_ => text);
+        Assert.Equal("#version 460\r\n            \r\n// 🌊\n       \nint x;", program.PhysicalLineProbe());
+        Assert.Equal(text, program.Text);
+    }
+
+    [Theory]
+    [InlineData("#line MACRO")]
+    [InlineData("#line 20 \\\n 4")]
+    [InlineData("#line 20\n#include \"file.glsl\"")]
+    [InlineData("#line 20\nint i = __LINE__;")]
+    [InlineData("#line 20\nint i = __FILE__;")]
+    [InlineData("#line 20\n#define JOIN(a,b) a##b")]
+    public void SkipsAmbiguousOrObservableLineDirectives(string text)
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry), Root, Entry).Compose(_ => text);
+        Assert.Null(program.PhysicalLineProbe());
+    }
+
+    [Fact]
     public void ComposesGeneratedVersionSharedSourceStageAndPostMainSourceInOrder()
     {
         var recipe = ShaderProgramSources.Parse(JArray.Parse("""

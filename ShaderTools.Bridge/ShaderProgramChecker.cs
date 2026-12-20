@@ -57,15 +57,33 @@ internal sealed class ShaderProgramChecker(string root, JObject settings, string
             await OpenIncludesAsync(server, uri, buffers, token).ConfigureAwait(false);
         }
         var report = await DiagnoseAsync(server, uri, token).ConfigureAwait(false);
+        bool physical = !program.HasLineDirectives;
+        if (!physical && report["items"]!.Any(d => (int?)d["severity"] is 1 or 2) &&
+            program.PhysicalLineProbe() is string probe)
+        {
+            // The first pass is authoritative. Only use positions from a matching
+            // report, never a new error, a reordered list or a different warning.
+            await server.WriteAsync(Message("textDocument/didChange", new JObject
+            {
+                ["textDocument"] = new JObject { ["uri"] = uri, ["version"] = 2 },
+                ["contentChanges"] = new JArray(new JObject { ["text"] = probe }),
+            }), token).ConfigureAwait(false);
+            var second = await DiagnoseAsync(server, uri, token).ConfigureAwait(false);
+            if (Identities(report).SequenceEqual(Identities(second)))
+            {
+                physical = true;
+                report["items"] = second["items"];
+            }
+        }
         var diagnostics = new JArray();
-        AddDiagnostics(diagnostics, (JArray)report["items"]!, program, null);
+        AddDiagnostics(diagnostics, (JArray)report["items"]!, physical ? program : null, null);
         if (report["relatedDocuments"] is JObject related)
         {
             foreach (var item in related.Properties())
             {
                 if (item.Value["items"] is JArray items && Uri.TryCreate(item.Name, UriKind.Absolute, out var file) && file.IsFile)
                 {
-                    AddDiagnostics(diagnostics, items, program, file.LocalPath);
+                    AddDiagnostics(diagnostics, items, null, file.LocalPath);
                 }
             }
         }
@@ -128,7 +146,10 @@ internal sealed class ShaderProgramChecker(string root, JObject settings, string
     private static JObject RequireResult(JObject reply) =>
         reply["result"] as JObject ?? throw new IOException((string?)reply.SelectToken("error.message") ?? "Missing compiler response.");
 
-    private static void AddDiagnostics(JArray output, JArray items, ShaderProgramText program, string? relatedFile)
+    private static IEnumerable<(int?, string?)> Identities(JObject report) =>
+        report["items"]!.Select(d => ((int?)d["severity"], (string?)d["message"]));
+
+    private static void AddDiagnostics(JArray output, JArray items, ShaderProgramText? program, string? relatedFile)
     {
         foreach (var item in items.OfType<JObject>())
         {
@@ -143,7 +164,7 @@ internal sealed class ShaderProgramChecker(string root, JObject settings, string
             else if (line is int number)
             {
                 issue["programLine"] = number;
-                if (!program.HasLineDirectives && program.TryMap(number, out var file, out var original))
+                if (program != null && program.TryMap(number, out var file, out var original))
                 {
                     issue["file"] = file;
                     issue["line"] = original;
