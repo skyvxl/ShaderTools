@@ -1262,6 +1262,102 @@ async function main() {
     }
   });
 
+  await runTest("simultaneous programs keep independent entry points and one owner for a shared file", async () => {
+    if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "simultaneous programs");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({ glsl: { targetClient: "None", spirvVersion: "None" } }));
+    const header = path.join(dir, "shared.glsl");
+    const headerText = "#if MODE == 1\nfloat shade1() { return 1.0; }\n#else\nfloat shade2() { return 2.0; }\n#endif\n";
+    writeFileSync(header, headerText);
+    const external = path.join(dir, "engine.inc");
+    writeFileSync(external, "const float engineValue = 1.0;\n");
+    openDocument(header, "shader-tools-glsl", 1, headerText);
+    const stages = [1, 2].map(mode => {
+      const file = path.join(dir, `lighting${mode}.frag`);
+      const text = `#version 460 core\n#if MODE != ${mode}\n#error wrong mode\n#endif\nvoid main() { float v = shade${mode}(); }\n`;
+      writeFileSync(file, text);
+      openDocument(file, "shader-tools-glsl", 1, text);
+      const shaderVariant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment",
+        defines: { MODE: String(mode) }, includes: [] };
+      const sources = [{ file, toLine: 1 }, header, { file, fromLine: 2 }];
+      if (mode === 2) sources.push(external);
+      return { file, text, mode, program: { shaderVariant, sources } };
+    });
+    const [first, second] = stages;
+    const activate = (current, other) => {
+      activeVariant = current?.program.shaderVariant ?? null;
+      const params = current ? { ...current.program } : { shaderVariant: null };
+      if (other) params.otherPrograms = [other.program];
+      connection.notify("textDocument/didChangeShaderVariant", params);
+    };
+    const edit = (version, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: uriFor(header), version }, contentChanges: [{ text }],
+    });
+    const errors = async file => (await pullDiagnostics(file)).filter(d => d.severity === 1);
+    const context = file => connection.request("shaderTools/compilationContext", { textDocument: { uri: uriFor(file) } });
+    const published = (marker, file, version, match) => connection.waitForNotification("textDocument/publishDiagnostics",
+      params => params.uri === uriFor(file) && params.version === version && match(params.diagnostics), marker, DIAGNOSTIC_TIMEOUT_MS);
+    try {
+      activate(second, first);
+      for (const { file, text, mode } of stages) {
+        assert.deepEqual(await errors(file), []);
+        assert.equal((await context(file)).defines.MODE, String(mode));
+        const definition = await connection.request("textDocument/definition", {
+          textDocument: { uri: uriFor(file) }, position: positionAt(text, `shade${mode}`, 2),
+        });
+        const target = [definition].flat().find(d => d && fileURLToPath(d.targetUri ?? d.uri).toLowerCase() === header.toLowerCase());
+        assert.ok(target, JSON.stringify(definition));
+        assert.deepEqual((target.targetSelectionRange ?? target.range).start, positionAt(headerText, `shade${mode}`));
+      }
+      assert.equal((await context(header)).defines.MODE, "2");
+
+      // The first program loses a function at its call site. Only the second sees a header error.
+      const marker = connection.marker();
+      edit(2, headerText.replace("shade1", "renamed").replace("2.0", "missingValue"));
+      const missingFunction = items => items.some(d => d.severity === 1 && d.message.includes("shade1"));
+      const missingValue = items => items.some(d => d.severity === 1 && d.message.includes("missingValue"));
+      await Promise.all([published(marker, first.file, 1, missingFunction), published(marker, header, 2, missingValue)]);
+      assert.ok(missingFunction(await errors(first.file)));
+      assert.ok(missingValue(await errors(header)));
+      for (const { sequence, message } of connection.notifications) {
+        if (sequence > marker && message.method === "textDocument/publishDiagnostics" &&
+            message.params.uri === uriFor(header) && message.params.version === 2) {
+          assert.ok(missingValue(message.params.diagnostics), "a background program overwrote shared diagnostics");
+        }
+      }
+
+      const switched = connection.marker();
+      activate(first, second);
+      await published(switched, header, 2, items => !items.some(d => d.severity === 1));
+      assert.equal((await context(header)).defines.MODE, "1");
+      assert.deepEqual(await errors(header), []);
+      assert.equal((await context(second.file)).defines.MODE, "2");
+      const restored = connection.marker();
+      edit(3, headerText);
+      await published(restored, first.file, 1, items => !items.some(d => d.severity === 1));
+      for (const stage of stages) assert.deepEqual(await errors(stage.file), []);
+
+      // Reload the older recipe after a disk edit outside the shader file watcher.
+      writeFileSync(external, "#error disk edit\n");
+      connection.notify("textDocument/didChangeShaderVariant", {
+        ...first.program, otherPrograms: [{ ...second.program, refresh: true }],
+      });
+      assert.ok((await errors(external)).some(d => d.message.includes("disk edit")));
+      assert.equal((await context(header)).defines.MODE, "1");
+
+      activate(first);
+      assert.ok((await errors(second.file)).some(d => d.message.includes("wrong mode")));
+      assert.deepEqual(await errors(first.file), []);
+      activate(null);
+      assert.ok((await errors(first.file)).some(d => d.message.includes("wrong mode")));
+    } finally {
+      if (activeVariant) activate(null);
+      closeDocument(header);
+      for (const stage of stages) closeDocument(stage.file);
+    }
+  });
+
   await runTest("assembled shader maps an unsaved header error and clears it after undo", async () => {
     if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
     const dir = path.join(temporaryRoot, "assembled program");

@@ -53,6 +53,7 @@ internal sealed class ShaderProgramSession : IDisposable
     }
 
     public string Uri { get; }
+    public bool IsStopped => server?.IsStopped == true;
     public IReadOnlyList<string> Files => parts.Files;
     public bool MayInclude(string file) => dependencies?.Contains(file) != false;
 

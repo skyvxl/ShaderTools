@@ -10,19 +10,22 @@ namespace ShaderTools.Core.Protocol
         private readonly Func<string, JObject> configuration;
         private readonly Func<string, string, ShaderConfiguration>? documentConfiguration;
         private readonly Func<string, string?>? compilationRoot;
+        private readonly Func<string, JObject?>? programVariant;
         private readonly Action<string> log;
         private readonly object gate = new object();
         private JObject? activeVariant;
         private string workspaceRoot;
 
         public ProtocolAdapter(string? workspaceRoot, Func<string, JObject> configuration, Action<string>? log = null,
-            Func<string, string, ShaderConfiguration>? documentConfiguration = null, Func<string, string?>? compilationRoot = null)
+            Func<string, string, ShaderConfiguration>? documentConfiguration = null, Func<string, string?>? compilationRoot = null,
+            Func<string, JObject?>? programVariant = null)
         {
             this.workspaceRoot = workspaceRoot ?? "";
             this.configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
             this.log = log ?? (_ => { });
             this.documentConfiguration = documentConfiguration;
             this.compilationRoot = compilationRoot;
+            this.programVariant = programVariant;
         }
         public string WorkspaceRoot { get { lock (gate) { return workspaceRoot; } } }
 
@@ -39,12 +42,15 @@ namespace ShaderTools.Core.Protocol
             string source = compilationRoot?.Invoke(uri) ?? uri;
             ShaderConfiguration? config = GetDocumentConfiguration(source);
             JObject settings = (JObject)(config?.Settings ?? configuration(WorkspaceRoot)).DeepClone();
-            JObject? variant;
-            lock (gate)
+            JObject? variant = programVariant?.Invoke(uri);
+            if (variant == null)
             {
-                variant = Uri.TryCreate((string?)activeVariant?["url"], UriKind.Absolute, out Uri selected) &&
-                    Uri.TryCreate(source, UriKind.Absolute, out Uri document) && selected == document
-                    ? (JObject?)activeVariant?.DeepClone() : null;
+                lock (gate)
+                {
+                    variant = Uri.TryCreate((string?)activeVariant?["url"], UriKind.Absolute, out Uri selected) &&
+                        Uri.TryCreate(source, UriKind.Absolute, out Uri document) && selected == document
+                        ? (JObject?)activeVariant?.DeepClone() : null;
+                }
             }
             string? directory = config == null ? WorkspaceRoot : Path.GetDirectoryName(config.ConfigurationPath);
             var paths = new JArray();

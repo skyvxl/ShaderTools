@@ -57,7 +57,7 @@ namespace ShaderTools.Bridge
             using ProjectRouter router = new ProjectRouter(server, configurationRoot, formatDirectory, configurations, documents, job, Log, serverWriter);
             var adapter = new ProtocolAdapter(root,
                 workspace => configurations.LoadWorkspace(string.IsNullOrEmpty(workspace) ? configurationRoot : workspace).Settings,
-                Log, configurations.LoadDocument, compilationRoot: router.CompilationRoot);
+                Log, configurations.LoadDocument, compilationRoot: router.CompilationRoot, programVariant: router.ProgramVariant);
             string? formatter = formatDirectory == null ? null : Path.Combine(formatDirectory, "clang-format.exe");
             var relay = new LspRelay(adapter, Log, positions: documents, serverWriter: serverWriter,
                 formatter: File.Exists(formatter) ? formatter : null, onFormatterStarted: job.Add);

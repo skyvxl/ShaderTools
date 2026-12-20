@@ -86,6 +86,7 @@ internal sealed class ProjectServer : IDisposable
     public HashSet<string> OpenDocuments { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, HashSet<string>> Dependencies { get; } = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
     public string Root { get; }
+    public bool IsStopped => stopped.IsCancellationRequested;
     public JObject Settings { get; }
 
     public HashSet<string> PreamblePaths { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

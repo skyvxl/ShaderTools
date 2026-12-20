@@ -37,7 +37,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private bool overlaysDirty;
     private volatile bool shuttingDown;
     private JObject? selection;
-    private volatile LiveShaderProgram? live;
+    private volatile LiveShaderPrograms live = LiveShaderPrograms.Empty;
     private JObject? variant;
     private ProjectServer? variantServer;
     // Immutable after publication. Local inspection and the server reader run concurrently with routing.
@@ -57,7 +57,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     }
 
     public string? CompilationRoot(string uri) =>
-        live is { Ordered: true } selected && selected.Contains(Key(uri)) ? selected.Entry.AbsoluteUri : NativeRoot(uri);
+        live.ForFile(Key(uri)) is { Ordered: true } selected ? selected.Entry.AbsoluteUri : NativeRoot(uri);
+
+    public JObject? ProgramVariant(string uri) => live.ForFile(Key(uri))?.Variant;
 
     private string? NativeRoot(string uri) =>
         compilationRoots.TryGetValue(Key(uri), out string root) ? root : null;
@@ -129,8 +131,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 return;
             case "shutdown":
                 shuttingDown = true;
-                live?.Dispose();
-                live = null;
+                StopPrograms();
                 lock (checkGate) { programCheck?.Cancellation.Cancel(); }
                 using (var grace = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
@@ -194,10 +195,10 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
         if (message["id"] != null)
         {
-            if (live is { } program && program.Contains(key) &&
-                (method == "textDocument/diagnostic" || (program.Ordered && ShaderProgramProjection.Handles(method!))))
+            if (live.ForRequest(key, method!) is { } program)
             {
-                _ = ForwardAsync(message, program.RequestAsync(message, key, query => owner.RequestAsync(query, lifetime.Token)));
+                _ = ForwardAsync(message, program.RequestAsync(message, key, query => owner.RequestAsync(query, lifetime.Token)),
+                    document: key, program: program);
                 return;
             }
             var responseTask = method == "textDocument/signatureHelp" &&
@@ -240,7 +241,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             }
             if (method is "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose" or "textDocument/didSave")
             {
-                live?.Refresh(key);
+                foreach (var program in live.All) { program.Refresh(key); }
             }
             overlaysDirty = true;
         }
@@ -287,7 +288,6 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         selection = message["params"] as JObject;
         variant = selection?["sources"] == null ? selection?["shaderVariant"] as JObject : null;
         variantServer = null;
-        SwitchProgram();
         if ((string?)variant?["url"] is string root)
         {
             variantServer = await GetServerAsync(ProjectRoot(root), token).ConfigureAwait(false);
@@ -295,59 +295,121 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
         await RefreshVariantAsync(token).ConfigureAwait(false);
         await MoveDocumentsAsync(token).ConfigureAwait(false);
+        // Restore standalone reports only after the new native variant and its owners are ready.
+        SwitchPrograms();
         overlaysDirty = true;
         RetireUnused();
     }
 
-    private void SwitchProgram()
+    private void StopPrograms()
     {
         var previous = live;
-        LiveShaderProgram? next = null;
-        try
+        live = LiveShaderPrograms.Empty;
+        foreach (var program in previous.All) { program.Dispose(); }
+    }
+
+    private IEnumerable<JObject> SelectedPrograms()
+    {
+        if (selection?["shaderVariant"] is not JObject) { yield break; }
+        if (selection["sources"] is JArray && selection["otherPrograms"] is JArray others)
         {
-            if (selection?["shaderVariant"] is not JObject selected ||
-                (string?)selected["shadingLanguage"] != "Glsl" || (string?)selected["entryPoint"] != "main" ||
-                !Uri.TryCreate((string?)selected["url"], UriKind.Absolute, out var entry) || !entry.IsFile) { return; }
-            string root = ProjectRoot(entry.AbsoluteUri);
-            var settings = Settings(root);
-            var sources = selection["sources"] as JArray;
-            // Keep the stock variant for native header ownership. On desktop GL, obtain
-            // the stage diagnostics via validation instead of the SPIR-V emission path.
-            if (sources == null && ((string?)settings.SelectToken("glsl.targetClient") != "None" ||
-                (string?)settings.SelectToken("glsl.spirvVersion") != "None" ||
-                ((string?)selected["stage"] ?? VariantCatalog.InferProgramStage(entry.LocalPath)) == null)) { return; }
-            var session = new ShaderProgramSession(root, settings, entry.LocalPath, selected,
-                sources ?? new JArray(entry.LocalPath), validate: false);
-            next = new LiveShaderProgram(session, entry, sources != null, documents,
-                ct => session.StartAsync(initialization!, executable, job, log, ct),
-                (parameters, accept) => Publish(Notification("textDocument/publishDiagnostics", parameters), accept: accept), log);
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            log("Cannot activate GLSL program: " + ex.Message);
-            Publish(Notification("window/showMessage", new JObject { ["type"] = 1, ["message"] = ex.Message }));
-        }
-        finally
-        {
-            live = next;
-            previous?.Dispose();
-            next?.Refresh();
-            if (previous != null)
+            foreach (var item in others.OfType<JObject>().Where(item => item["sources"] is JArray)
+                .Take(VariantSelection.MaxPrograms - 1))
             {
-                foreach (string path in previous.Files)
-                {
-                    if (next?.Contains(path) == true) { continue; }
-                    string uri = new Uri(path).AbsoluteUri;
-                    Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = new JArray() }));
-                    if (owners.TryGetValue(path, out var owner)) { _ = RestoreDiagnosticsAsync(owner, uri, next); }
-                }
+                yield return item;
             }
+        }
+        yield return selection;
+    }
+
+    private void SwitchPrograms(Func<LiveShaderProgram, bool>? restart = null)
+    {
+        var previous = live;
+        var programs = new List<LiveShaderProgram>();
+        var entries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // The last entry takes priority if a client repeats a stage.
+        foreach (var recipe in SelectedPrograms().Reverse())
+        {
+            if (recipe["shaderVariant"] is not JObject selected ||
+                (string?)selected["shadingLanguage"] != "Glsl" || (string?)selected["entryPoint"] != "main" ||
+                !Uri.TryCreate((string?)selected["url"], UriKind.Absolute, out var entry) || !entry.IsFile ||
+                !entries.Add(entry.LocalPath)) { continue; }
+            var sources = recipe["sources"] as JArray;
+            var existing = previous.ForFile(entry.LocalPath);
+            bool reload = restart == null && recipe["refresh"] is JValue { Value: true };
+            if (!reload && existing != null && existing.Matches(selected, sources) && restart?.Invoke(existing) != true)
+            {
+                programs.Add(existing);
+                continue;
+            }
+            try
+            {
+                var program = StartProgram(entry, selected, sources);
+                if (program != null) { programs.Add(program); }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                log("Cannot activate GLSL program: " + ex.Message);
+                Publish(Notification("window/showMessage", new JObject { ["type"] = 1, ["message"] = ex.Message }));
+            }
+        }
+
+        programs.Reverse();
+        var next = new LiveShaderPrograms(programs);
+        live = next;
+        foreach (var program in previous.All)
+        {
+            if (!programs.Contains(program)) { program.Dispose(); }
+        }
+        bool reselected = restart == null && programs.Count == previous.All.Count;
+        foreach (var program in programs)
+        {
+            // Reactivating the same entry also picks up externally edited, unwatched source files.
+            if (!previous.All.Contains(program) || (reselected && programs.Last() == program)) { program.Refresh(); }
+            else if (program.Files.Any(file => next.ForFile(file) == program && previous.ForFile(file) != program))
+            {
+                program.Republish();
+            }
+        }
+        foreach (string path in previous.Files)
+        {
+            if (next.ForFile(path) != null) { continue; }
+            string uri = new Uri(path).AbsoluteUri;
+            Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = new JArray() }),
+                accept: () => live.ForFile(path) == null);
+            if (owners.TryGetValue(path, out var owner)) { _ = RestoreDiagnosticsAsync(owner, uri); }
         }
     }
 
-    private async Task RestoreDiagnosticsAsync(ProjectServer owner, string uri, LiveShaderProgram? selectionAfterChange)
+    private LiveShaderProgram? StartProgram(Uri entry, JObject selected, JArray? sources)
+    {
+        string root = ProjectRoot(entry.AbsoluteUri);
+        var settings = Settings(root);
+        // Keep the stock variant for native header ownership. On desktop GL, obtain
+        // the stage diagnostics via validation instead of the SPIR-V emission path.
+        if (sources == null && ((string?)settings.SelectToken("glsl.targetClient") != "None" ||
+            (string?)settings.SelectToken("glsl.spirvVersion") != "None" ||
+            ((string?)selected["stage"] ?? VariantCatalog.InferProgramStage(entry.LocalPath)) == null)) { return null; }
+        var session = new ShaderProgramSession(root, settings, entry.LocalPath, selected,
+            sources ?? new JArray(entry.LocalPath), validate: false);
+        LiveShaderProgram? program = null;
+        program = new LiveShaderProgram(session, entry, selected, sources, documents,
+            ct => session.StartAsync(initialization!, executable, job, log, ct),
+            (parameters, accept) =>
+            {
+                string file = Key((string)parameters["uri"]!);
+                // Recheck after queueing: a newer activation can take over a shared file.
+                if (live.ForFile(file) != program) { return; }
+                Publish(Notification("textDocument/publishDiagnostics", parameters),
+                    accept: () => accept() && live.ForFile(file) == program);
+            }, log);
+        return program;
+    }
+
+    private async Task RestoreDiagnosticsAsync(ProjectServer owner, string uri)
     {
         int? version = documents.GetDocumentVersion(uri);
+        var nativeVariant = variant;
         try
         {
             var reply = await owner.RequestAsync(Notification("textDocument/diagnostic",
@@ -355,7 +417,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             if (reply.SelectToken("result.items") is JArray items)
             {
                 Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = items }),
-                    owner, accept: () => live == selectionAfterChange && documents.GetDocumentVersion(uri) == version);
+                    owner, accept: () => variant == nativeVariant && live.ForFile(Key(uri)) == null &&
+                        documents.GetDocumentVersion(uri) == version);
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
@@ -550,20 +613,23 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         if (!owners.IsEmpty || variantServer != null) { RetireUnused(); }
         if (selection?["shaderVariant"] is JObject)
         {
-            if (watchedFiles == null) { SwitchProgram(); }
-            else if (live is { } active && watchedFiles.SelectToken("params.changes") is JArray changes)
+            if (watchedFiles == null)
             {
-                foreach (var change in changes)
+                SwitchPrograms(program => changedPreamble == null ||
+                    string.Equals(ProjectRoot(program.Entry.AbsoluteUri), changedPreamble.Root, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (watchedFiles.SelectToken("params.changes") is JArray changes)
+            {
+                var changed = changes.OfType<JObject>().Select(change => (string?)change["uri"])
+                    .Where(path => path != null && documents.GetDocumentVersion(path) == null)
+                    .Select(path => Key(path!)).ToArray();
+                var restart = new HashSet<LiveShaderProgram>();
+                foreach (var program in live.All)
                 {
-                    if ((string?)change["uri"] is not string path) { continue; }
-                    string key = Key(path);
-                    if (active.Contains(key) && documents.GetDocumentVersion(path) == null)
-                    {
-                        active.Refresh(key);
-                        break;
-                    }
-                    if (active.MayInclude(key)) { SwitchProgram(); break; }
+                    if (changed.Any(file => !program.Contains(file) && program.MayInclude(file))) { restart.Add(program); }
+                    else if (changed.Any(program.Contains)) { program.Refresh(); }
                 }
+                if (restart.Count > 0) { SwitchPrograms(restart.Contains); }
             }
         }
         if (changedPreamble != null) { await SyncOverlaysAsync(token).ConfigureAwait(false); }
@@ -619,14 +685,15 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     }
 
     private async Task ForwardAsync(JObject request, Task<JObject> operation, ProjectServer? owner = null,
-        string? document = null, bool localFields = false)
+        string? document = null, bool localFields = false, LiveShaderProgram? program = null)
     {
         try
         {
             long generation = (string?)request["method"] == "textDocument/definition" ? documents.DocumentGeneration : -1;
             JObject reply = await operation.ConfigureAwait(false);
             reply["id"] = request["id"]!.DeepClone();
-            if (owner != null && (!IsCurrent(owner) || (document != null && owners.TryGetValue(document, out var current) && current != owner)))
+            if ((document != null && live.ForRequest(document, (string)request["method"]!) != program) ||
+                (owner != null && (!IsCurrent(owner) || (document != null && owners.TryGetValue(document, out var current) && current != owner))))
             {
                 reply = RequestLifetime.Error(request["id"]!, -32801, "Shader project changed during analysis.");
             }
@@ -668,7 +735,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         if ((string?)message["method"] == "textDocument/publishDiagnostics" && (string?)message.SelectToken("params.uri") is string uri)
         {
             string path = Key(uri);
-            if (live?.Contains(path) == true) { return false; }
+            if (live.ForFile(path) != null) { return false; }
             if (retiring)
             {
                 if (!preambleDiagnostics.TryGetValue(path, out var previous) || previous != server) { return false; }
@@ -724,7 +791,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     public void Dispose()
     {
         lifetime.Cancel();
-        live?.Dispose();
+        StopPrograms();
         foreach (var server in servers.Values) { Remove(server); }
     }
 

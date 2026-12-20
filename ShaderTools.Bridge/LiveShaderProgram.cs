@@ -14,6 +14,7 @@ namespace ShaderTools.Bridge;
 internal sealed class LiveShaderProgram : IDisposable
 {
     private readonly ShaderProgramSession session;
+    private readonly JArray? sources;
     private readonly PositionEncodingConverter documents;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim writer = new(1, 1);
@@ -22,7 +23,7 @@ internal sealed class LiveShaderProgram : IDisposable
     private readonly Action<string> log;
     private volatile Revision? current;
 
-    public LiveShaderProgram(ShaderProgramSession session, Uri entry, bool ordered, PositionEncodingConverter documents,
+    public LiveShaderProgram(ShaderProgramSession session, Uri entry, JObject variant, JArray? sources, PositionEncodingConverter documents,
         Func<CancellationToken, Task> start, Action<JObject, Func<bool>> publish, Action<string> log)
     {
         this.session = session;
@@ -30,16 +31,23 @@ internal sealed class LiveShaderProgram : IDisposable
         this.publish = publish;
         this.log = log;
         Entry = entry;
-        Ordered = ordered;
-        Files = ordered ? session.Files : new[] { entry.LocalPath };
+        Variant = (JObject)variant.DeepClone();
+        this.sources = (JArray?)sources?.DeepClone();
+        Files = Ordered ? session.Files : new[] { entry.LocalPath };
         started = Task.Run(() => start(lifetime.Token));
     }
 
     public Uri Entry { get; }
-    public bool Ordered { get; }
+    public JObject Variant { get; }
+    public bool Ordered => sources != null;
+    public bool Matches(JObject variant, JArray? recipe) =>
+        !started.IsFaulted && !session.IsStopped && JToken.DeepEquals(Variant, variant) && JToken.DeepEquals(sources, recipe);
     public IReadOnlyList<string> Files { get; }
     public bool Contains(string file) => Files.Contains(file, StringComparer.OrdinalIgnoreCase);
     public bool MayInclude(string file) => session.MayInclude(file);
+
+    // When a shared source changes owners, its new owner may already have a cached report.
+    public void Republish() => _ = PublishAsync(current!);
 
     public void Refresh(string? changed = null)
     {
