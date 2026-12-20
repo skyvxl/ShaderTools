@@ -1148,7 +1148,104 @@ async function main() {
     const variant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: { BAND_COUNT: "8" }, includes: [] };
     const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant, sources: [stage] });
     assert.ok(!diagnostics.some(d => d.severity === 1), JSON.stringify(diagnostics));
-    assert.equal(readFileSync(stage, "utf8"), source);
+    openDocument(stage, "shader-tools-glsl", 1, source);
+    try {
+      activeVariant = variant;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: variant });
+      const selected = await pullDiagnostics(stage);
+      assert.ok(!selected.some(d => d.severity === 1), JSON.stringify(selected));
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      const automatic = await pullDiagnostics(stage);
+      assert.ok(automatic.some(d => d.severity === 1 && d.message.includes("wrong band count")), JSON.stringify(automatic));
+      assert.equal(readFileSync(stage, "utf8"), source);
+    } finally {
+      if (activeVariant) connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(stage);
+    }
+  });
+
+  await runTest("active programs share an editable GLSL header with distinct defines and UTF-16 navigation", async () => {
+    if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "live programs");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, ".shadertools.json"), JSON.stringify({ glsl: { targetClient: "None", spirvVersion: "None" } }));
+    const header = path.join(dir, "色.glsl"), tail = path.join(dir, "tail.glsl");
+    const headerText = "#if LIGHT_MODE == 1\r\nconst float scale = 2.0;\r\n#else\r\nconst float scale = 3.0;\r\n#endif\r\n" +
+      "/* 🧭 */ float shadeShared(float x) { return x * scale; }\r\n";
+    writeFileSync(header, headerText);
+    writeFileSync(tail, "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\n");
+    const stages = [1, 2].map(mode => {
+      const file = path.join(dir, `lighting${mode}.frag`);
+      const text = `#if LIGHT_MODE != ${mode}\n#error wrong program\n#endif\n` +
+        "layout(location=0) out vec4 color;\nvoid main(){ /* 🌊 */ float v = shadeShared(1.0); color=vec4(v); }\n#define STAGE_COMPLETE 1\n";
+      writeFileSync(file, text);
+      openDocument(file, "shader-tools-glsl", 1, text);
+      return { file, text, mode };
+    });
+    const activate = stage => {
+      activeVariant = { url: uriFor(stage.file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment",
+        defines: { LIGHT_MODE: String(stage.mode) }, includes: [] };
+      connection.notify("textDocument/didChangeShaderVariant", {
+        shaderVariant: activeVariant, sources: [{ text: "#version 460 core" }, header, stage.file, tail],
+      });
+    };
+    const edit = (version, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: uriFor(header), version }, contentChanges: [{ text }],
+    });
+    const errors = async file => (await pullDiagnostics(file)).filter(d => d.severity === 1);
+    openDocument(header, "shader-tools-glsl", 1, headerText);
+    try {
+      const [first, second] = stages;
+      activate(first);
+      assert.deepEqual(await errors(first.file), []);
+      const textDocument = { uri: uriFor(first.file) };
+      const position = positionAt(first.text, "shadeShared", 2);
+      const definition = await connection.request("textDocument/definition", { textDocument, position });
+      const target = [definition].flat().find(d => d && fileURLToPath(d.targetUri ?? d.uri).toLowerCase() === header.toLowerCase());
+      assert.ok(target, JSON.stringify(definition));
+      assert.deepEqual((target.targetSelectionRange ?? target.range).start, positionAt(headerText, "shadeShared"));
+      const hover = await connection.request("textDocument/hover", { textDocument, position });
+      assert.match(JSON.stringify(hover?.contents ?? null), /shadeShared/);
+      const hasSharedCompletion = async () => completionItems(await connection.request("textDocument/completion", {
+        textDocument, position: positionAt(first.text, "shadeShared"), context: { triggerKind: 1 },
+      })).some(item => item.label === "shadeShared");
+      assert.equal(await hasSharedCompletion(), true, "missing shared function completion");
+
+      const marker = connection.marker();
+      edit(2, headerText.replace("2.0", "missingScale"));
+      await connection.waitForNotification("textDocument/publishDiagnostics", params =>
+        params.uri === uriFor(header) && params.version === 2 &&
+        params.diagnostics.some(d => d.range.start.line === 1 && d.message.includes("missingScale")),
+        marker, DIAGNOSTIC_TIMEOUT_MS);
+      const broken = await errors(header);
+      assert.ok(broken.some(d => d.range.start.line === 1 && d.message.includes("missingScale")), JSON.stringify(broken));
+      activate(second);
+      assert.deepEqual(await errors(header), []);
+      assert.deepEqual(await errors(second.file), []);
+      activate(first);
+      assert.ok((await errors(header)).some(d => d.message.includes("missingScale")));
+      edit(3, headerText);
+      assert.deepEqual(await errors(header), []);
+      assert.deepEqual(await errors(first.file), []);
+      writeFileSync(tail, "#error updated tail\n");
+      const changed = () => connection.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriFor(tail), type: 2 }] });
+      changed();
+      assert.ok((await errors(tail)).some(d => d.message.includes("updated tail")));
+      writeFileSync(tail, "#ifndef STAGE_COMPLETE\n#error tail must follow stage\n#endif\n");
+      changed();
+      assert.deepEqual(await errors(tail), []);
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      assert.equal(await hasSharedCompletion(), false, "Automatic retained the shared function");
+      assert.equal(readFileSync(header, "utf8"), headerText);
+    } finally {
+      if (activeVariant) connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(header);
+      for (const stage of stages) closeDocument(stage.file);
+    }
   });
 
   await runTest("assembled shader maps an unsaved header error and clears it after undo", async () => {

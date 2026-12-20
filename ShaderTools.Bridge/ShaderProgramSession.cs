@@ -18,6 +18,9 @@ internal sealed class ShaderProgramSession : IDisposable
     private readonly ShaderProgramSources parts;
     private readonly Dictionary<string, string> overlays = new(StringComparer.OrdinalIgnoreCase);
     private readonly string probeUri;
+    private readonly SemaphoreSlim probeGate = new(1, 1);
+    private int probeVersion;
+    private volatile HashSet<string>? dependencies;
     private int version;
     private ProjectServer? server;
     private bool hasIncludes;
@@ -51,6 +54,7 @@ internal sealed class ShaderProgramSession : IDisposable
 
     public string Uri { get; }
     public IReadOnlyList<string> Files => parts.Files;
+    public bool MayInclude(string file) => dependencies?.Contains(file) != false;
 
     public async Task StartAsync(JObject initialization, string executable, ProcessJob job, Action<string> log, CancellationToken token)
     {
@@ -77,6 +81,7 @@ internal sealed class ShaderProgramSession : IDisposable
         });
         await SetTextAsync(Uri, program.Text, token).ConfigureAwait(false);
         hasIncludes = program.Text.IndexOf("include", StringComparison.Ordinal) >= 0;
+        dependencies = hasIncludes ? null : new HashSet<string>();
         if (overlays.Count != 0 || (hasIncludes && buffers.Count != 0))
         {
             await UpdateIncludesAsync(buffers, token).ConfigureAwait(false);
@@ -129,6 +134,7 @@ internal sealed class ShaderProgramSession : IDisposable
                 added = true;
             }
             if (added) { continue; }
+            dependencies = tree;
             foreach (var file in overlays.Keys.Where(file => !tree.Contains(file)).ToArray())
             {
                 await CloseIncludeAsync(file, token).ConfigureAwait(false);
@@ -156,13 +162,30 @@ internal sealed class ShaderProgramSession : IDisposable
             program.PhysicalLineProbe() is string probe)
         {
             // Keep the live stage untouched while verifying the coordinates separately.
-            await SetTextAsync(probeUri, probe, token).ConfigureAwait(false);
-            var second = await DiagnoseAsync(server!, probeUri, token).ConfigureAwait(false);
-            if (Identities(report).SequenceEqual(Identities(second)))
+            await probeGate.WaitAsync(token).ConfigureAwait(false);
+            try
             {
-                physical = true;
-                report["items"] = second["items"];
+                var document = new JObject { ["uri"] = probeUri, ["version"] = ++probeVersion };
+                var payload = new JObject { ["textDocument"] = document };
+                if (probeVersion == 1)
+                {
+                    document["languageId"] = "glsl";
+                    document["text"] = probe;
+                    await server!.WriteAsync(Message("textDocument/didOpen", payload), token).ConfigureAwait(false);
+                }
+                else
+                {
+                    payload["contentChanges"] = new JArray(new JObject { ["text"] = probe });
+                    await server!.WriteAsync(Message("textDocument/didChange", payload), token).ConfigureAwait(false);
+                }
+                var second = await DiagnoseAsync(server, probeUri, token).ConfigureAwait(false);
+                if (Identities(report).SequenceEqual(Identities(second)))
+                {
+                    physical = true;
+                    report["items"] = second["items"];
+                }
             }
+            finally { probeGate.Release(); }
         }
         return (report, physical);
     }

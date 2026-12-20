@@ -23,7 +23,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private readonly Action<string> log;
     private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
     private readonly SemaphoreSlim writeGate;
-    private readonly BlockingCollection<(ProjectServer? source, JObject message, bool retiring)> incoming = new(256);
+    private readonly BlockingCollection<(ProjectServer? source, JObject message, bool retiring, Func<bool>? accept)> incoming = new(256);
     private readonly Dictionary<string, ProjectServer> preambleDiagnostics = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ProjectServer> servers = new ConcurrentDictionary<string, ProjectServer>(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ProjectServer> owners = new ConcurrentDictionary<string, ProjectServer>(StringComparer.OrdinalIgnoreCase);
@@ -36,6 +36,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private JObject? initialization;
     private bool overlaysDirty;
     private volatile bool shuttingDown;
+    private JObject? selection;
+    private volatile LiveShaderProgram? live;
     private JObject? variant;
     private ProjectServer? variantServer;
     // Immutable after publication. Local inspection and the server reader run concurrently with routing.
@@ -55,6 +57,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     }
 
     public string? CompilationRoot(string uri) =>
+        live is { Ordered: true } selected && selected.Contains(Key(uri)) ? selected.Entry.AbsoluteUri : NativeRoot(uri);
+
+    private string? NativeRoot(string uri) =>
         compilationRoots.TryGetValue(Key(uri), out string root) ? root : null;
 
     public async Task<JObject?> ReadAsync(CancellationToken token)
@@ -65,6 +70,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             while (true)
             {
                 var item = await Task.Run(() => incoming.Take(linked.Token), linked.Token).ConfigureAwait(false);
+                if (item.accept != null && !item.accept()) { continue; }
                 if (item.source == null || AcceptNotification(item.source, item.message, item.retiring)) { return item.message; }
             }
         }
@@ -123,6 +129,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 return;
             case "shutdown":
                 shuttingDown = true;
+                live?.Dispose();
+                live = null;
                 lock (checkGate) { programCheck?.Cancellation.Cancel(); }
                 using (var grace = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
@@ -178,7 +186,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             return;
         }
         ProjectServer owner = owners.TryGetValue(key, out ProjectServer current) ? current :
-            await GetServerAsync(ProjectRoot(CompilationRoot(uri) ?? uri), token).ConfigureAwait(false);
+            await GetServerAsync(ProjectRoot(NativeRoot(uri) ?? uri), token).ConfigureAwait(false);
         if (method == "textDocument/didOpen")
         {
             owners[key] = owner;
@@ -186,6 +194,12 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
         if (message["id"] != null)
         {
+            if (live is { } program && program.Contains(key) &&
+                (method == "textDocument/diagnostic" || (program.Ordered && ShaderProgramProjection.Handles(method!))))
+            {
+                _ = ForwardAsync(message, program.RequestAsync(message, key, query => owner.RequestAsync(query, lifetime.Token)));
+                return;
+            }
             var responseTask = method == "textDocument/signatureHelp" &&
                 languages.TryGetValue(key, out string languageId) && languageId == "glsl"
                 ? NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token))
@@ -223,6 +237,10 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 languages.Remove(key);
                 Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = new JArray() }));
                 RetireUnused();
+            }
+            if (method is "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose" or "textDocument/didSave")
+            {
+                live?.Refresh(key);
             }
             overlaysDirty = true;
         }
@@ -266,8 +284,10 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         {
             await variantServer.SetVariantAsync(Notification("textDocument/didChangeShaderVariant", new JObject { ["shaderVariant"] = null }), token).ConfigureAwait(false);
         }
-        variant = message.SelectToken("params.shaderVariant") as JObject;
+        selection = message["params"] as JObject;
+        variant = selection?["sources"] == null ? selection?["shaderVariant"] as JObject : null;
         variantServer = null;
+        SwitchProgram();
         if ((string?)variant?["url"] is string root)
         {
             variantServer = await GetServerAsync(ProjectRoot(root), token).ConfigureAwait(false);
@@ -277,6 +297,71 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         await MoveDocumentsAsync(token).ConfigureAwait(false);
         overlaysDirty = true;
         RetireUnused();
+    }
+
+    private void SwitchProgram()
+    {
+        var previous = live;
+        LiveShaderProgram? next = null;
+        try
+        {
+            if (selection?["shaderVariant"] is not JObject selected ||
+                (string?)selected["shadingLanguage"] != "Glsl" || (string?)selected["entryPoint"] != "main" ||
+                !Uri.TryCreate((string?)selected["url"], UriKind.Absolute, out var entry) || !entry.IsFile) { return; }
+            string root = ProjectRoot(entry.AbsoluteUri);
+            var settings = Settings(root);
+            var sources = selection["sources"] as JArray;
+            // Keep the stock variant for native header ownership. On desktop GL, obtain
+            // the stage diagnostics via validation instead of the SPIR-V emission path.
+            if (sources == null && ((string?)settings.SelectToken("glsl.targetClient") != "None" ||
+                (string?)settings.SelectToken("glsl.spirvVersion") != "None" ||
+                ((string?)selected["stage"] ?? VariantCatalog.InferProgramStage(entry.LocalPath)) == null)) { return; }
+            var session = new ShaderProgramSession(root, settings, entry.LocalPath, selected,
+                sources ?? new JArray(entry.LocalPath), validate: false);
+            next = new LiveShaderProgram(session, entry, sources != null, documents,
+                ct => session.StartAsync(initialization!, executable, job, log, ct),
+                (parameters, accept) => Publish(Notification("textDocument/publishDiagnostics", parameters), accept: accept), log);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            log("Cannot activate GLSL program: " + ex.Message);
+            Publish(Notification("window/showMessage", new JObject { ["type"] = 1, ["message"] = ex.Message }));
+        }
+        finally
+        {
+            live = next;
+            previous?.Dispose();
+            next?.Refresh();
+            if (previous != null)
+            {
+                foreach (string path in previous.Files)
+                {
+                    if (next?.Contains(path) == true) { continue; }
+                    string uri = new Uri(path).AbsoluteUri;
+                    Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = new JArray() }));
+                    if (owners.TryGetValue(path, out var owner)) { _ = RestoreDiagnosticsAsync(owner, uri, next); }
+                }
+            }
+        }
+    }
+
+    private async Task RestoreDiagnosticsAsync(ProjectServer owner, string uri, LiveShaderProgram? selectionAfterChange)
+    {
+        int? version = documents.GetDocumentVersion(uri);
+        try
+        {
+            var reply = await owner.RequestAsync(Notification("textDocument/diagnostic",
+                new JObject { ["textDocument"] = new JObject { ["uri"] = uri } }), lifetime.Token).ConfigureAwait(false);
+            if (reply.SelectToken("result.items") is JArray items)
+            {
+                Publish(Notification("textDocument/publishDiagnostics", new JObject { ["uri"] = uri, ["diagnostics"] = items }),
+                    owner, accept: () => live == selectionAfterChange && documents.GetDocumentVersion(uri) == version);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            log("Standalone diagnostics unavailable: " + ex.Message);
+        }
     }
 
     private async Task RefreshVariantAsync(CancellationToken token)
@@ -296,7 +381,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         {
             string key = Key(document.Uri);
             if (!languages.TryGetValue(key, out string language)) { continue; }
-            string destination = ProjectRoot(CompilationRoot(document.Uri) ?? document.Uri);
+            string destination = ProjectRoot(NativeRoot(document.Uri) ?? document.Uri);
             var server = await GetServerAsync(destination, token).ConfigureAwait(false);
             owners[key] = server;
             await OpenAsync(server, document, language, token, server.OpenDocuments.Count != 0 || server == variantServer).ConfigureAwait(false);
@@ -463,6 +548,24 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         await MoveDocumentsAsync(token).ConfigureAwait(false);
         overlaysDirty = true;
         if (!owners.IsEmpty || variantServer != null) { RetireUnused(); }
+        if (selection?["shaderVariant"] is JObject)
+        {
+            if (watchedFiles == null) { SwitchProgram(); }
+            else if (live is { } active && watchedFiles.SelectToken("params.changes") is JArray changes)
+            {
+                foreach (var change in changes)
+                {
+                    if ((string?)change["uri"] is not string path) { continue; }
+                    string key = Key(path);
+                    if (active.Contains(key) && documents.GetDocumentVersion(path) == null)
+                    {
+                        active.Refresh(key);
+                        break;
+                    }
+                    if (active.MayInclude(key)) { SwitchProgram(); break; }
+                }
+            }
+        }
         if (changedPreamble != null) { await SyncOverlaysAsync(token).ConfigureAwait(false); }
     }
 
@@ -565,6 +668,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         if ((string?)message["method"] == "textDocument/publishDiagnostics" && (string?)message.SelectToken("params.uri") is string uri)
         {
             string path = Key(uri);
+            if (live?.Contains(path) == true) { return false; }
             if (retiring)
             {
                 if (!preambleDiagnostics.TryGetValue(path, out var previous) || previous != server) { return false; }
@@ -589,9 +693,9 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
     }
 
-    private void Publish(JObject message, ProjectServer? source = null, bool retiring = false)
+    private void Publish(JObject message, ProjectServer? source = null, bool retiring = false, Func<bool>? accept = null)
     {
-        try { incoming.Add((source, message, retiring), lifetime.Token); }
+        try { incoming.Add((source, message, retiring, accept), lifetime.Token); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
 
@@ -620,6 +724,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     public void Dispose()
     {
         lifetime.Cancel();
+        live?.Dispose();
         foreach (var server in servers.Values) { Remove(server); }
     }
 
