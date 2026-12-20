@@ -66,6 +66,9 @@ namespace ShaderTools.VisualStudio.LanguageClient
             _=documents.GetOrAdd(uri, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult(true);
             if (IsReady)
             {
+                // At startup the first taggers can request hints and folds before VS sends didOpen.
+                string openedUri = ShaderDiagnostics.NormalizeUri(uri);
+                if (openedUri != null) { ShaderUiNotifications.Post(() => ShaderClientReadiness.Refresh(openedUri)); }
                 OnWorkspaceChanged();
             }
         }

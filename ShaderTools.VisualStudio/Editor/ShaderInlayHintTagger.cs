@@ -164,14 +164,10 @@ namespace ShaderTools.VisualStudio.Editor
             }
         }
 
-        public void OnClientReadinessChanged()
+        public void OnClientReadinessChanged(string openedUri)
         {
-            lock (gate)
-            {
-                catalogLoaded = false;
-            }
-
-            ScheduleRefresh(0);
+            if (openedUri != null && !ShaderEditorBufferState.UriEquals(ownerState.DocumentUri, openedUri)) { return; }
+            ScheduleRefresh(0, reloadCatalog: true);
         }
 
         public void OnShaderOptionsChanged()

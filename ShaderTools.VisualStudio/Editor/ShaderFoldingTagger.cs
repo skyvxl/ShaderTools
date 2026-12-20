@@ -104,8 +104,9 @@ namespace ShaderTools.VisualStudio.Editor
             }
         }
 
-        public void OnClientReadinessChanged()
+        public void OnClientReadinessChanged(string openedUri)
         {
+            if (openedUri != null && !ShaderEditorBufferState.UriEquals(documentUri, openedUri)) { return; }
             ScheduleRefresh(0);
         }
 
@@ -453,11 +454,13 @@ namespace ShaderTools.VisualStudio.Editor
             }
         }
 
-        private static void OnReadyChanged(object sender, EventArgs e)
+        private static void OnReadyChanged(object sender, EventArgs e) => Refresh(null);
+
+        internal static void Refresh(string openedUri)
         {
             foreach (IShaderClientReadinessListener listener in Snapshot())
             {
-                listener.OnClientReadinessChanged();
+                listener.OnClientReadinessChanged(openedUri);
             }
         }
 
@@ -475,6 +478,6 @@ namespace ShaderTools.VisualStudio.Editor
 
     internal interface IShaderClientReadinessListener
     {
-        void OnClientReadinessChanged();
+        void OnClientReadinessChanged(string openedUri);
     }
 }
