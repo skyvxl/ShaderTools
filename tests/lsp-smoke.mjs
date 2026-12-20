@@ -1476,6 +1476,80 @@ async function main() {
     }
   });
 
+  await runTest("manual checks reuse a compiler without retaining stale files, defines or includes", async () => {
+    if (options.serverOnly) throw new SkipTest("program checks are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "check reuse");
+    mkdirSync(dir);
+    const file = path.join(dir, "stage.frag"), header = path.join(dir, "value.glsl");
+    const variant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: { MODE: "1" } };
+    const check = async (choice = variant) => {
+      const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant: choice, sources: [file] });
+      return diagnostics.filter(d => d.severity === 1);
+    };
+    const clean = "#version 460 core\n#if MODE != 1\n#error wrong mode\n#endif\nvoid main(){}\n";
+    writeFileSync(file, clean);
+    assert.deepEqual(await check(), []);
+    const started = connection.serverPids.size;
+    assert.deepEqual(await check(), []);
+    // Closed files get no didChange. Two errors in succession exercise paired #line probes.
+    for (const [prefix, symbol, line] of [["", "firstValue", 2], ["\n", "secondValue", 3]]) {
+      writeFileSync(file, "#version 460 core\n#line 80 7\n" + prefix + "void main(){float v=" + symbol + ";}\n");
+      const errors = await check();
+      assert.ok(errors.some(d => d.line === line && d.message.includes(symbol)), JSON.stringify(errors));
+    }
+    writeFileSync(file, clean);
+    assert.deepEqual(await check(), []);
+    assert.equal(connection.serverPids.size, started, "an unchanged recipe launched another compiler");
+    const wrong = await check({ ...variant, defines: { MODE: "2" } });
+    assert.ok(wrong.some(d => d.message.includes("wrong mode")), JSON.stringify(wrong));
+    assert.deepEqual(await check(), []);
+
+    writeFileSync(file, '#version 460 core\n#extension GL_GOOGLE_include_directive: require\n#include "value.glsl"\nvoid main(){}\n');
+    writeFileSync(header, "float value = 1.0;\n");
+    assert.deepEqual(await check(), []);
+    writeFileSync(header, "float value = changedOnDisk;\n");
+    const changed = await check();
+    assert.ok(changed.some(d => d.message.includes("changedOnDisk")), JSON.stringify(changed));
+  });
+
+  await runTest("the latest program edit wins after a burst and undo", async () => {
+    if (options.serverOnly) throw new SkipTest("program diagnostics are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "program typing");
+    mkdirSync(dir);
+    const file = path.join(dir, "typed.frag"), uri = uriFor(file);
+    const variant = { url: uri, shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {} };
+    const clean = "#version 460 core\n#line 40 1\nvoid main(){float x=1.0;}\n";
+    writeFileSync(file, clean);
+    openDocument(file, "shader-tools-glsl", 1, clean);
+    let version = 1;
+    const edit = text => connection.notify("textDocument/didChange", {
+      textDocument: { uri, version: ++version }, contentChanges: [{ text }],
+    });
+    const errors = async () => (await pullDiagnostics(file)).filter(d => d.severity === 1);
+    try {
+      activeVariant = variant;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: variant, sources: [file] });
+      assert.deepEqual(await errors(), []);
+      edit(clean.replace("1.0", "previousError"));
+      assert.ok((await errors()).some(d => d.message.includes("previousError")));
+      const mark = connection.marker();
+      for (let i = 0; i < 20; i++) edit(clean.replace("1.0", "typing" + i));
+      edit(clean.replace("1.0", "finalError"));
+      const last = await errors();
+      assert.ok(last.some(d => d.range.start.line === 2 && d.message.includes("finalError")), JSON.stringify(last));
+      await connection.waitForNotification("textDocument/publishDiagnostics",
+        p => p.uri === uri && p.version === version && p.diagnostics.some(d => d.message.includes("finalError")), mark);
+      edit(clean);
+      assert.deepEqual(await errors(), []);
+      await connection.waitForNotification("textDocument/publishDiagnostics",
+        p => p.uri === uri && p.version === version && !p.diagnostics.some(d => d.severity === 1), mark);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      closeDocument(file);
+    }
+  });
+
   await runTest("editing either side of an expanded include moves live and one-shot source ranges", async () => {
     if (options.serverOnly) throw new SkipTest("source mapping is provided by the Bridge");
     const dir = path.join(temporaryRoot, "tracked slices");
