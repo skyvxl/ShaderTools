@@ -48,6 +48,7 @@ namespace ShaderTools.VisualStudio.Editor
         private string documentUri;
         private readonly ClassificationTag classificationTag;
         private DiagnosticSet diagnostics = DiagnosticSet.Empty;
+        private NormalizedSnapshotSpanCollection inactive = new NormalizedSnapshotSpanCollection();
         private int snapshotVersion = -1;
         private bool disposed;
 
@@ -66,6 +67,30 @@ namespace ShaderTools.VisualStudio.Editor
         }
 
         public event EventHandler<SnapshotSpanEventArgs> TagsChanged;
+
+        internal event Action InactiveRegionsChanged;
+        internal NormalizedSnapshotSpanCollection InactiveRegions
+        {
+            get { lock (gate) { return inactive; } }
+        }
+
+        private bool UpdateRegions(DiagnosticSet value)
+        {
+            diagnostics = value ?? DiagnosticSet.Empty;
+            ITextSnapshot snapshot = buffer.CurrentSnapshot;
+            snapshotVersion = snapshot.Version.VersionNumber;
+            if (inactive.Count == 0 && diagnostics.InactiveRanges.Count == 0) { return false; }
+
+            var spans = new List<Span>();
+            foreach (var range in diagnostics.InactiveRanges)
+            {
+                if (range.TryGetSpan(snapshot, out Span span)) { spans.Add(span); }
+            }
+            var next = new NormalizedSnapshotSpanCollection(snapshot, spans);
+            if (inactive.SequenceEqual(next)) { return false; }
+            inactive = next;
+            return true;
+        }
 
         public IEnumerable<ITagSpan<ClassificationTag>> GetTags(NormalizedSnapshotSpanCollection spans)
         {
@@ -119,6 +144,7 @@ namespace ShaderTools.VisualStudio.Editor
 
         internal void SetDiagnostics(string uri, DiagnosticSet value)
         {
+            bool changed;
             lock (gate)
             {
                 if (disposed || !ShaderEditorBufferState.UriEquals(documentUri, uri))
@@ -126,15 +152,16 @@ namespace ShaderTools.VisualStudio.Editor
                     return;
                 }
 
-                diagnostics = value ?? DiagnosticSet.Empty;
-                snapshotVersion = buffer.CurrentSnapshot.Version.VersionNumber;
+                changed = UpdateRegions(value);
             }
 
+            if (changed) { InactiveRegionsChanged?.Invoke(); }
             RaiseTagsChanged();
         }
 
         internal void ClearDiagnostics()
         {
+            bool changed;
             lock (gate)
             {
                 if (disposed)
@@ -142,10 +169,10 @@ namespace ShaderTools.VisualStudio.Editor
                     return;
                 }
 
-                diagnostics = DiagnosticSet.Empty;
-                snapshotVersion = buffer.CurrentSnapshot.Version.VersionNumber;
+                changed = UpdateRegions(DiagnosticSet.Empty);
             }
 
+            if (changed) { InactiveRegionsChanged?.Invoke(); }
             RaiseTagsChanged();
         }
 
@@ -161,6 +188,7 @@ namespace ShaderTools.VisualStudio.Editor
 
         internal void ChangeDocumentUri(string newUri, DiagnosticSet current)
         {
+            bool changed;
             lock (gate)
             {
                 if (disposed)
@@ -169,10 +197,10 @@ namespace ShaderTools.VisualStudio.Editor
                 }
 
                 documentUri = newUri;
-                diagnostics = current ?? DiagnosticSet.Empty;
-                snapshotVersion = buffer.CurrentSnapshot.Version.VersionNumber;
+                changed = UpdateRegions(current);
             }
 
+            if (changed) { InactiveRegionsChanged?.Invoke(); }
             RaiseTagsChanged();
         }
 
@@ -187,6 +215,12 @@ namespace ShaderTools.VisualStudio.Editor
 
                 diagnostics = DiagnosticSet.Empty;
                 snapshotVersion = e.After.Version.VersionNumber;
+                // Keep inactive hints hidden between the edit and the next compiler report.
+                if (inactive.Count > 0)
+                {
+                    inactive = new NormalizedSnapshotSpanCollection(inactive.Select(span =>
+                        span.TranslateTo(e.After, SpanTrackingMode.EdgeExclusive)));
+                }
             }
 
             RaiseTagsChanged();

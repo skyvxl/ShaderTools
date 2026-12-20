@@ -437,13 +437,12 @@ namespace ShaderTools.VisualStudio.Editor
             }
         }
 
-        private static void OnReadyChanged(object sender, EventArgs e)
+        internal static IShaderClientReadinessListener[] Snapshot()
         {
-            IShaderClientReadinessListener[] liveListeners;
             lock (Gate)
             {
                 Prune();
-                liveListeners = Listeners
+                return Listeners
                     .Select(reference =>
                     {
                         _=reference.TryGetTarget(out IShaderClientReadinessListener target);
@@ -452,8 +451,11 @@ namespace ShaderTools.VisualStudio.Editor
                     .Where(listener => listener != null)
                     .ToArray();
             }
+        }
 
-            foreach (IShaderClientReadinessListener listener in liveListeners)
+        private static void OnReadyChanged(object sender, EventArgs e)
+        {
+            foreach (IShaderClientReadinessListener listener in Snapshot())
             {
                 listener.OnClientReadinessChanged();
             }

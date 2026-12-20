@@ -72,6 +72,7 @@ namespace ShaderTools.VisualStudio.Editor
         private readonly IWpfTextView view;
         private readonly ITextBuffer buffer;
         private readonly ShaderEditorBufferState ownerState;
+        private readonly ShaderInactiveCodeTagger inactiveCode;
         private readonly IClassificationFormatMap formatMap;
         private string documentUri;
         private CancellationTokenSource refreshCancellation;
@@ -93,11 +94,13 @@ namespace ShaderTools.VisualStudio.Editor
             this.view = view ?? throw new ArgumentNullException(nameof(view));
             this.buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
             this.ownerState = ownerState ?? throw new ArgumentNullException(nameof(ownerState));
+            inactiveCode = ownerState.GetInactiveTagger();
             this.documentUri = documentUri;
             this.formatMap = formatMap ?? throw new ArgumentNullException(nameof(formatMap));
             cache.Clear(buffer.CurrentSnapshot.Version.VersionNumber, buffer.CurrentSnapshot.GetText());
 
             buffer.Changed += OnBufferChanged;
+            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged += RaiseTagsChanged; }
             view.Closed += OnViewClosed;
             formatMap.ClassificationFormatMappingChanged += OnFormatMappingChanged;
             ShaderClientReadiness.Register(this);
@@ -128,9 +131,12 @@ namespace ShaderTools.VisualStudio.Editor
             }
 
             PruneAdornments(current);
+            var inactive = inactiveCode?.InactiveRegions;
             foreach (ParameterHint hint in current)
             {
-                if (!TryGetPosition(hint, snapshot, out int position) || !Contains(spans, position))
+                if (!TryGetPosition(hint, snapshot, out int position) || !Contains(spans, position) ||
+                    (inactive?.Count > 0 && inactive[0].Snapshot == snapshot && position < snapshot.Length &&
+                        inactive.OverlapsWith(new SnapshotSpan(snapshot, position, 1))))
                 {
                     continue;
                 }
@@ -191,6 +197,7 @@ namespace ShaderTools.VisualStudio.Editor
             }
 
             ScheduleRefresh(0, clear: true);
+            RefreshOtherSources(oldUri ?? newUri);
         }
 
         private void OnBufferChanged(object sender, TextContentChangedEventArgs e)
@@ -235,11 +242,36 @@ namespace ShaderTools.VisualStudio.Editor
             }
 
             ScheduleRefresh(DebounceMilliseconds);
+            RefreshOtherSources(ownerState.DocumentUri);
+        }
+
+        private static void RefreshOtherSources(string changedUri)
+        {
+            var files = LanguageClient.ShaderLanguageClient.Instance?.ActiveVariant?.Sources?.Files;
+            if (files == null || files.Count < 2 || !Options.ShaderOptions.Current.EnableInlayHints ||
+                !IsSource(changedUri))
+            {
+                return;
+            }
+
+            // A signature edit can change the hints in a caller whose own snapshot hasn't changed.
+            foreach (var tagger in ShaderClientReadiness.Snapshot().OfType<ShaderInlayHintTagger>())
+            {
+                string uri = tagger.ownerState.DocumentUri;
+                if (!ShaderEditorBufferState.UriEquals(uri, changedUri) && IsSource(uri))
+                {
+                    tagger.ScheduleRefresh(DebounceMilliseconds, reloadCatalog: true);
+                }
+            }
+
+            bool IsSource(string value) => Uri.TryCreate(value, UriKind.Absolute, out Uri uri) && uri.IsFile &&
+                files.Contains(uri.LocalPath, StringComparer.OrdinalIgnoreCase);
         }
 
         private void OnViewClosed(object sender, EventArgs e)
         {
             Dispose();
+            RefreshOtherSources(ownerState.DocumentUri);
         }
 
         private void OnFormatMappingChanged(object sender, EventArgs e)
@@ -248,7 +280,7 @@ namespace ShaderTools.VisualStudio.Editor
             RaiseTagsChanged();
         }
 
-        private void ScheduleRefresh(int delayMilliseconds, bool clear = false)
+        private void ScheduleRefresh(int delayMilliseconds, bool clear = false, bool reloadCatalog = false)
         {
             CancellationTokenSource previousCancellation;
             CancellationTokenSource currentCancellation = null;
@@ -265,6 +297,7 @@ namespace ShaderTools.VisualStudio.Editor
 
                 previousCancellation = refreshCancellation;
                 refreshCancellation = null;
+                if (reloadCatalog) { catalogLoaded = false; }
                 if (clear || !enabled)
                 {
                     cache.Clear(buffer.CurrentSnapshot.Version.VersionNumber, buffer.CurrentSnapshot.GetText());
@@ -602,6 +635,7 @@ namespace ShaderTools.VisualStudio.Editor
             }
 
             buffer.Changed -= OnBufferChanged;
+            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged -= RaiseTagsChanged; }
             view.Closed -= OnViewClosed;
             formatMap.ClassificationFormatMappingChanged -= OnFormatMappingChanged;
             ShaderClientReadiness.Unregister(this);
