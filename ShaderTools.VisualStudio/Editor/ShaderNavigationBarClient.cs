@@ -168,8 +168,12 @@ namespace ShaderTools.VisualStudio.Editor
                 return;
             }
 
-            view = focused;
-            RefreshSelections();
+            // Returning from the dropdown must keep a manually selected scope until the caret moves.
+            if (!ReferenceEquals(view, focused))
+            {
+                view = focused;
+                RefreshSelections();
+            }
             if (active && (pending != null || !IsCurrent))
             {
                 ScheduleRefresh();
@@ -356,38 +360,51 @@ namespace ShaderTools.VisualStudio.Editor
         public int OnItemChosen(int combo, int index)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            ShaderNavigationSymbol item = Item(combo, index);
-            if (item == null || disposed || !active || view == null || view.IsClosed || !IsCurrent)
+            IWpfTextView editor = view;
+            if (disposed || !active || editor == null || editor.IsClosed)
             {
                 return VSConstants.S_OK;
             }
 
-            if (combo == 0)
+            if (IsCurrent && Item(combo, index) is ShaderNavigationSymbol item)
             {
-                scopeIndex = index;
-                _=(bar?.RefreshCombo(1, -1));
-                if (index == 0)
+                if (combo == 0 && scopeIndex != index)
                 {
-                    return VSConstants.S_OK;
+                    scopeIndex = index;
+                    _=bar?.RefreshCombo(1, -1);
+                }
+                if (combo != 0 || index != 0)
+                {
+                    NavigateTo(editor, item);
                 }
             }
-            ITextSnapshot snapshot = Buffer.CurrentSnapshot;
+
+            // VS can leave keyboard focus in a closed combo, even for (Global Scope) or a stale entry.
+            if (!disposed && active && ReferenceEquals(editor, view) && !editor.IsClosed)
+            {
+                _=editor.VisualElement.Focus();
+            }
+            return VSConstants.S_OK;
+        }
+
+        private static void NavigateTo(IWpfTextView editor, ShaderNavigationSymbol item)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            ITextSnapshot snapshot = editor.TextSnapshot;
             if (item.SelectionStart.Line >= snapshot.LineCount)
             {
-                return VSConstants.S_OK;
+                return;
             }
 
             ITextSnapshotLine line = snapshot.GetLineFromLineNumber(item.SelectionStart.Line);
             if (item.SelectionStart.Character > line.Length)
             {
-                return VSConstants.S_OK;
+                return;
             }
 
             SnapshotPoint target = new SnapshotPoint(snapshot, line.Start.Position + item.SelectionStart.Character);
-            _=view.Caret.MoveTo(target);
-            view.ViewScroller.EnsureSpanVisible(new SnapshotSpan(target, 0));
-            _=view.VisualElement.Focus();
-            return VSConstants.S_OK;
+            _=editor.Caret.MoveTo(target);
+            editor.ViewScroller.EnsureSpanVisible(new SnapshotSpan(target, 0));
         }
         public int OnItemSelected(int combo, int index)
         {
