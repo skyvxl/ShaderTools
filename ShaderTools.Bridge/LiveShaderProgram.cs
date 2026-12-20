@@ -35,7 +35,7 @@ internal sealed class LiveShaderProgram : IDisposable
         Entry = entry;
         Variant = (JObject)variant.DeepClone();
         this.sources = (JArray?)sources?.DeepClone();
-        Files = Ordered ? session.Files : new[] { entry.LocalPath };
+        Files = session.Files;
         publishTimer = new Timer(PublishLatest, null, Timeout.Infinite, Timeout.Infinite);
         started = Task.Run(() => start(lifetime.Token));
     }
@@ -47,8 +47,14 @@ internal sealed class LiveShaderProgram : IDisposable
         !started.IsFaulted && !session.IsStopped && JToken.DeepEquals(Variant, variant) && JToken.DeepEquals(sources, recipe);
     public IReadOnlyList<string> Files { get; }
     public bool Contains(string file) => Files.Contains(file, StringComparer.OrdinalIgnoreCase);
-    public bool MayInclude(string file) => session.MayInclude(file);
-    public bool DependsOn(string file) => session.Files.Contains(file, StringComparer.OrdinalIgnoreCase) || MayInclude(file);
+    public bool MayInclude(string file, bool newFile = false)
+    {
+        // A pending edit can introduce a header that was absent from the previous tree.
+        // Don't start a lazy compilation on the client pump to find out.
+        var text = current?.Text;
+        return text == null || !text.IsValueCreated || text.Value.Status != TaskStatus.RanToCompletion ||
+            session.MayInclude(file, newFile);
+    }
 
     // When a shared source changes owners, its new owner may already have a cached report.
     public void Republish()

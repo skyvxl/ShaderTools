@@ -1294,6 +1294,41 @@ async function main() {
     }
   });
 
+  await runTest("desktop variants keep preamble diagnostics when opened and reload project defines", async () => {
+    if (options.serverOnly) throw new SkipTest("desktop program diagnostics are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "desktop preamble");
+    mkdirSync(dir);
+    const settings = path.join(dir, ".shadertools.json");
+    const stage = path.join(dir, "main.frag"), header = path.join(dir, "prefix.glsl");
+    const configure = value => writeFileSync(settings, JSON.stringify({
+      glsl: { targetClient: "None", spirvVersion: "None", preamble: "prefix.glsl" },
+      defines: { ENABLE_TINT: value },
+    }));
+    configure("1");
+    const source = "void main() {}\n";
+    const prefix = "#version 460 core\n#if MODE == 2 && ENABLE_TINT\nfloat tint = missingTint;\n#endif\n";
+    writeFileSync(stage, source);
+    writeFileSync(header, prefix);
+    openDocument(stage, "shader-tools-glsl", 1, source);
+    try {
+      activeVariant = { url: uriFor(stage), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: { MODE: "2" } };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant });
+      await pullDiagnostics(stage);
+      openDocument(header, "shader-tools-glsl", 1, prefix);
+      const errors = async () => (await pullDiagnostics(header)).filter(d => d.severity === 1);
+      const broken = await errors();
+      assert.ok(broken.some(d => d.range.start.line === 2 && d.message.includes("missingTint")), JSON.stringify(broken));
+      configure("0");
+      connection.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriFor(settings), type: 2 }] });
+      assert.deepEqual(await errors(), []);
+    } finally {
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(header);
+      closeDocument(stage);
+    }
+  });
+
   await runTest("active programs share an editable GLSL header with distinct defines and UTF-16 navigation", async () => {
     if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
     const dir = path.join(temporaryRoot, "live programs");
@@ -1552,6 +1587,69 @@ async function main() {
     writeFileSync(header, "float value = changedOnDisk;\n");
     const changed = await check();
     assert.ok(changed.some(d => d.message.includes("changedOnDisk")), JSON.stringify(changed));
+  });
+
+  await runTest("a live program uses a newly included buffer and discards its unsaved edits on close", async () => {
+    if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "program include edits");
+    mkdirSync(dir);
+    const file = path.join(dir, "stage.frag"), header = path.join(dir, "brightness.glsl");
+    const value = "#define BRIGHTNESS 1.0\n";
+    const local = "#version 460 core\n" + value + "void main(){float v=BRIGHTNESS;}\n";
+    const included = local.replace(value, '#extension GL_GOOGLE_include_directive : require\n#include "brightness.glsl"\n');
+    writeFileSync(file, local);
+    writeFileSync(header, value);
+    openDocument(file, "shader-tools-glsl", 1, local);
+    openDocument(header, "shader-tools-glsl", 1, value);
+    let headerOpen = true;
+    const edit = (source, text) => connection.notify("textDocument/didChange", {
+      textDocument: { uri: uriFor(source), version: 2 }, contentChanges: [{ text }],
+    });
+    const errors = async () => (await pullDiagnostics(file)).filter(d => d.severity === 1);
+    try {
+      activeVariant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {} };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant, sources: [file] });
+      assert.deepEqual(await errors(), []);
+      // Both edits arrive before the previous dependency tree can be rebuilt.
+      edit(file, included);
+      edit(header, value.replace("1.0", "unsavedBrightness"));
+      const broken = await errors();
+      assert.ok(broken.some(d => d.message.includes("unsavedBrightness")), JSON.stringify(broken));
+      closeDocument(header);
+      headerOpen = false;
+      assert.deepEqual(await errors(), []);
+      assert.equal(readFileSync(header, "utf8"), value);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      if (headerOpen) closeDocument(header);
+      closeDocument(file);
+    }
+  });
+
+  await runTest("a live program resolves a missing include when the file is created", async () => {
+    if (options.serverOnly) throw new SkipTest("live programs are provided by the Bridge");
+    const dir = path.join(temporaryRoot, "program missing include");
+    mkdirSync(dir);
+    const file = path.join(dir, "stage.frag"), header = path.join(dir, "created.glsl");
+    const text = '#version 460 core\n#extension GL_GOOGLE_include_directive : require\n#include "created.glsl"\n' +
+      "void main(){float v=BRIGHTNESS;}\n";
+    writeFileSync(file, text);
+    openDocument(file, "shader-tools-glsl", 1, text);
+    const errors = async () => (await pullDiagnostics(file)).filter(d => d.severity === 1);
+    try {
+      activeVariant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "fragment", defines: {} };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant, sources: [file] });
+      const missing = await errors();
+      assert.ok(missing.some(d => d.message.includes("created.glsl")), JSON.stringify(missing));
+      writeFileSync(header, "#define BRIGHTNESS 1.0\n");
+      connection.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriFor(header), type: 1 }] });
+      assert.deepEqual(await errors(), []);
+    } finally {
+      activeVariant = null;
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      closeDocument(file);
+    }
   });
 
   await runTest("the latest program edit wins after a burst and undo", async () => {

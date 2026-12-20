@@ -251,7 +251,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 IReadOnlyList<ShaderDocumentSnapshot>? snapshots = null;
                 foreach (var program in live.All)
                 {
-                    if (program.DependsOn(key))
+                    if (program.Contains(key) || program.MayInclude(key, method == "textDocument/didOpen"))
                     {
                         program.Refresh(snapshots ??= documents.CaptureOpenDocuments());
                     }
@@ -643,14 +643,19 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             }
             else if (watchedFiles.SelectToken("params.changes") is JArray changes)
             {
-                var changed = changes.OfType<JObject>().Select(change => (string?)change["uri"])
-                    .Where(path => path != null && documents.GetDocumentVersion(path) == null)
-                    .Select(path => Key(path!)).ToArray();
+                var changed = changes.OfType<JObject>()
+                    .Where(change => (string?)change["uri"] is string path && documents.GetDocumentVersion(path) == null)
+                    .Select(change => (File: Key((string)change["uri"]!), Created: (int?)change["type"] == 1)).ToArray();
+                if (changed.Any(c => string.Equals(Path.GetFileName(c.File), ShaderConfiguration.FileName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    SwitchPrograms(_ => true);
+                    return;
+                }
                 var restart = new HashSet<LiveShaderProgram>();
                 foreach (var program in live.All)
                 {
-                    if (changed.Any(file => !program.Contains(file) && program.MayInclude(file))) { restart.Add(program); }
-                    else if (changed.Any(program.Contains)) { program.Refresh(); }
+                    if (changed.Any(c => !program.Contains(c.File) && program.MayInclude(c.File, c.Created))) { restart.Add(program); }
+                    else if (changed.Any(c => program.Contains(c.File))) { program.Refresh(); }
                 }
                 if (restart.Count > 0) { SwitchPrograms(restart.Contains); }
             }

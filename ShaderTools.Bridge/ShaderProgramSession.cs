@@ -22,6 +22,7 @@ internal sealed class ShaderProgramSession : IDisposable
     private readonly string probeUri;
     private readonly SemaphoreSlim probeGate = new(1, 1);
     private int probeVersion;
+    private static readonly HashSet<string> NoIncludes = new();
     private volatile HashSet<string>? dependencies;
     private int version;
     private ProjectServer? server;
@@ -76,7 +77,12 @@ internal sealed class ShaderProgramSession : IDisposable
     public bool IsStopped => server?.IsStopped == true;
     public bool HasDefines => settings["defines"] is JObject { HasValues: true };
     public IReadOnlyList<string> Files => parts.Files;
-    public bool MayInclude(string file) => dependencies?.Contains(file) != false;
+    public bool MayInclude(string file, bool newFile)
+    {
+        var tree = dependencies;
+        // Unresolved includes aren't listed in the server's dependency tree.
+        return tree == null || (newFile && tree != NoIncludes) || tree.Contains(file);
+    }
 
     public async Task StartAsync(JObject initialization, string executable, ProcessJob job, Action<string> log, CancellationToken token)
     {
@@ -105,7 +111,7 @@ internal sealed class ShaderProgramSession : IDisposable
         lastStage = null;
         await SetTextAsync(Uri, program.Text, token).ConfigureAwait(false);
         bool hasIncludes = MayHaveIncludes(program.Text);
-        dependencies = hasIncludes ? null : new HashSet<string>();
+        dependencies = hasIncludes ? null : NoIncludes;
         if (overlays.Count != 0 || (hasIncludes && buffers.Count != 0))
         {
             await UpdateIncludesAsync(buffers, hasIncludes, token).ConfigureAwait(false);
@@ -170,6 +176,13 @@ internal sealed class ShaderProgramSession : IDisposable
 
     private async Task CloseIncludeAsync(string file, CancellationToken token)
     {
+        // shader-sense retains the last overlay for includers after didClose.
+        // Restore the saved text before releasing an edited header.
+        if (File.Exists(file))
+        {
+            string saved = ReadSource(file);
+            if (saved != overlays[file]) { await SetTextAsync(new Uri(file).AbsoluteUri, saved, token).ConfigureAwait(false); }
+        }
         await server!.WriteAsync(Message("textDocument/didClose", new JObject
         {
             ["textDocument"] = new JObject { ["uri"] = new Uri(file).AbsoluteUri }
