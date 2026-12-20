@@ -54,6 +54,40 @@ public sealed class DocumentSymbolTests
     }
 
     [Fact]
+    public void RepeatedStructAndBufferFieldsAppearOncePerDeclaration()
+    {
+        var type = Symbol("Instance", 26, 2, 2);
+        type["detail"] = "struct Instance";
+        var field = Symbol("vp", 13, 5, 5);
+        field["detail"] = "mat4 vp";
+        var sameLine = (JObject)field.DeepClone();
+        sameLine["range"]!["start"]!["character"] = 20;
+        sameLine["range"]!["end"]!["character"] = 22;
+        sameLine["selectionRange"] = sameLine["range"]!.DeepClone();
+        var model = ShaderDocumentSymbols.Read(new JArray(type, field, type.DeepClone(), field.DeepClone(), sameLine));
+
+        Assert.Equal(new[] { "(Global Scope)", "Instance" }, model.Scopes.Select(x => x.Label));
+        Assert.Equal(new[] { 0, 20 }, model.Scopes[0].Members.Select(x => x.SelectionStart.Character));
+        Assert.Equal((0, 1), model.Select(5, 21));
+    }
+
+    [Fact]
+    public void NestedDuplicatesAreRemovedWithoutMergingOverloads()
+    {
+        var type = Symbol("Light", 23, 0, 8);
+        var first = Symbol("sample", 6, 2, 4);
+        first["detail"] = "float sample(float x)";
+        var second = (JObject)first.DeepClone();
+        second["detail"] = "vec2 sample(vec2 x)";
+        type["children"] = new JArray(first, first.DeepClone(), second);
+
+        var model = ShaderDocumentSymbols.Read(new JArray(type, type.DeepClone()));
+        Assert.Equal(2, model.Scopes.Count);
+        Assert.Equal(new[] { "float sample(float x)", "vec2 sample(vec2 x)" },
+            model.Scopes[1].Members.Select(x => x.Label).OrderBy(label => label));
+    }
+
+    [Fact]
     public void OverloadsUseSignaturesAndDuplicateSignaturesUseLocations()
     {
         var a = Symbol("mix", 12, 0, 2); a["detail"] = "float mix(float x)";

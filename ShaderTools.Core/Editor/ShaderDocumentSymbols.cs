@@ -62,7 +62,8 @@ namespace ShaderTools.Core.Editor
             }
 
             List<(ShaderNavigationSymbol Symbol, string Container)> flat = [];
-            foreach (JObject value in array.OfType<JObject>())
+            // shader-sense can repeat a block or struct symbol for each field.
+            foreach (JObject value in array.Distinct(JToken.EqualityComparer).OfType<JObject>())
             {
                 if (value["location"] is JObject location)
                 {
@@ -143,7 +144,7 @@ namespace ShaderTools.Core.Editor
                 scopes.Add(symbol);
                 if (value["children"] is JArray children)
                 {
-                    foreach (JObject child in children.OfType<JObject>())
+                    foreach (JObject child in children.Distinct(JToken.EqualityComparer).OfType<JObject>())
                     {
                         AddNested(child, symbol, symbol.Label + "::");
                     }
