@@ -171,7 +171,11 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
         }
         if (message["id"] != null)
         {
-            _ = ForwardAsync(message, owner.RequestAsync(message, lifetime.Token), owner, key);
+            var responseTask = method == "textDocument/signatureHelp" &&
+                languages.TryGetValue(key, out string languageId) && languageId == "glsl"
+                ? NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token))
+                : owner.RequestAsync(message, lifetime.Token);
+            _ = ForwardAsync(message, responseTask, owner, key);
         }
         else
         {

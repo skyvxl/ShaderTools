@@ -170,6 +170,38 @@ internal sealed class ShaderCallSyntax
         return new ParameterHint(line, argument.Start - lineStarts[line], label, paddingLeft, paddingRight, identity ?? new object());
     }
 
+    internal static (string Name, int Offset, int Parameter)? NestedCall(string prefix)
+    {
+        List<Token> tokens = Lex(prefix, out bool inTrivia);
+        if (inTrivia) { return null; }
+        var stack = new Stack<(string Delimiter, Token? Name, int Commas)>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            Token t = tokens[i];
+            if (t.Text == "(" || t.Text == "[" || t.Text == "{")
+            {
+                Token? name = null;
+                if (t.Text == "(" && i > 0 && tokens[i - 1].Identifier && !IsControl(tokens[i - 1].Text) &&
+                    (i < 2 || (tokens[i - 2].Text != "." && (!tokens[i - 2].Identifier || tokens[i - 2].Text == "return")))) { name = tokens[i - 1]; }
+                stack.Push((t.Text, name, 0));
+            }
+            else if (t.Text == ")" || t.Text == "]" || t.Text == "}")
+            {
+                if (stack.Count == 0) { continue; }
+                string expected = t.Text == ")" ? "(" : t.Text == "]" ? "[" : "{";
+                if (stack.Peek().Delimiter != expected) { return null; }
+                stack.Pop();
+            }
+            else if (t.Text == "," && stack.Count > 0 && stack.Peek().Delimiter == "(")
+            {
+                var f = stack.Pop(); stack.Push((f.Delimiter, f.Name, f.Commas + 1));
+            }
+        }
+        if (stack.Count == 0 || stack.Peek().Name == null || stack.Count(f => f.Name != null) < 2) { return null; }
+        var current = stack.Peek();
+        return (current.Name!.Text, current.Name.Start, current.Commas);
+    }
+
     private static Call ReadCall(List<Token> tokens, int open)
     {
         Call call = new Call();
@@ -255,8 +287,11 @@ internal sealed class ShaderCallSyntax
             name.StartsWith("vec", StringComparison.Ordinal) || name.StartsWith("mat", StringComparison.Ordinal);
     }
 
-    private static List<Token> Lex(string text)
+    internal static List<Token> Lex(string text) => Lex(text, out _);
+
+    private static List<Token> Lex(string text, out bool inTrivia)
     {
+        inTrivia = false;
         List<Token> result = [];
         for (int i = 0; i < text.Length;)
         {
@@ -268,6 +303,7 @@ internal sealed class ShaderCallSyntax
                     i++;
                 }
 
+                inTrivia = i == text.Length;
                 continue;
             }
             if (text[i] == '/' && i + 1 < text.Length && text[i + 1] == '*')
@@ -278,6 +314,7 @@ internal sealed class ShaderCallSyntax
                     i++;
                 }
 
+                inTrivia = i + 1 >= text.Length;
                 i = Math.Min(text.Length, i + 2);
                 continue;
             }
@@ -292,11 +329,13 @@ internal sealed class ShaderCallSyntax
             }
             else if (text[start] is '"' or '\'')
             {
+                inTrivia = true;
                 while (i < text.Length)
                 {
                     if (text[i] == '\\') { i = Math.Min(text.Length, i + 2); continue; }
                     if (text[i++] == text[start])
                     {
+                        inTrivia = false;
                         break;
                     }
                 }

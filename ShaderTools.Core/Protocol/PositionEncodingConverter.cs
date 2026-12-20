@@ -969,7 +969,7 @@ namespace ShaderTools.Core.Protocol
             return true;
         }
 
-        private static bool TryScalarToUtf16(string text, int line, int scalarCharacter, out int utf16Character)
+        internal static bool TryScalarToUtf16(string text, int line, int scalarCharacter, out int utf16Character)
         {
             utf16Character = 0;
             if (!TryGetLine(text, line, out int lineStart, out int lineLength))
