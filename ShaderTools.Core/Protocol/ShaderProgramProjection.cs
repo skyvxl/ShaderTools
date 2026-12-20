@@ -2,6 +2,7 @@ using Newtonsoft.Json.Linq;
 using ShaderTools.Core.Configuration;
 using System;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace ShaderTools.Core.Protocol;
@@ -14,18 +15,33 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
     public static bool Handles(string method) => method is
         "textDocument/definition" or "textDocument/declaration" or "textDocument/typeDefinition" or
         "textDocument/implementation" or "textDocument/references" or "textDocument/documentHighlight" or
-        "textDocument/hover" or "textDocument/signatureHelp" or "textDocument/completion";
+        "textDocument/hover" or "textDocument/signatureHelp" or "textDocument/completion" or "textDocument/inlayHint";
 
     public JObject? ProjectRequest(JObject original)
     {
-        if (!Handles((string?)original["method"] ?? "") ||
-            FilePath(original.SelectToken("params.textDocument.uri")) is not string source ||
-            Line(original.SelectToken("params.position")) is not int line ||
-            !program.TryProject(source, line, out int projected)) { return null; }
+        string method = (string?)original["method"] ?? "";
+        if (!Handles(method) || FilePath(original.SelectToken("params.textDocument.uri")) is not string source) { return null; }
 
         var request = (JObject)original.DeepClone();
         request["params"]!["textDocument"]!["uri"] = programUri;
-        request["params"]!["position"]!["line"] = projected;
+        if (method == "textDocument/inlayHint")
+        {
+            if (!HintRange(original, source, out _, out _)) { return null; }
+            // A file can be split around other parts. Ask once, since shader-sense
+            // only returns hints for calls wholly contained in the queried range.
+            int tail = Math.Max(program.Text.LastIndexOf('\n'), program.Text.LastIndexOf('\r')) + 1;
+            request["params"]!["range"] = new JObject
+            {
+                ["start"] = new JObject { ["line"] = 0, ["character"] = 0 },
+                ["end"] = new JObject { ["line"] = program.LastLine, ["character"] = Encoding.UTF8.GetByteCount(program.Text.Substring(tail)) }
+            };
+        }
+        else
+        {
+            if (Line(original.SelectToken("params.position")) is not int line ||
+                !program.TryProject(source, line, out int projected)) { return null; }
+            request["params"]!["position"]!["line"] = projected;
+        }
         return request;
     }
 
@@ -56,12 +72,74 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
             case "textDocument/documentHighlight":
                 if (result is JArray highlights) { Filter(highlights, h => RestoreRange(h["range"], source, out _)); }
                 break;
+            case "textDocument/inlayHint":
+                if (result is JArray hints)
+                {
+                    if (HintRange(original, source, out var start, out var end))
+                    {
+                        Filter(hints, hint => RestoreHint(hint, source, start, end));
+                    }
+                    else { hints.Clear(); }
+                }
+                break;
             default:
                 if (result is JArray locations) { Filter(locations, item => RestoreLocation(item, source)); }
                 else if (result is JObject target && !RestoreLocation(target, source)) { reply["result"] = JValue.CreateNull(); }
                 break;
         }
         return reply;
+    }
+
+    private bool HintRange(JObject original, string source, out (int Line, int Byte) start, out (int Line, int Byte) end)
+    {
+        start = end = default;
+        if (original.SelectToken("params.range") is not JObject range ||
+            !Boundary(range["start"], out start) || !Boundary(range["end"], out end) ||
+            start.CompareTo(end) >= 0) { return false; }
+        return program.HasUniqueLine(source, start.Line, end.Byte == 0 ? end.Line - 1 : end.Line);
+
+        // Request columns are scalars, returned hint columns are UTF-8 bytes.
+        // Only the two boundary lines need column conversion for filtering.
+        bool Boundary(JToken? point, out (int Line, int Byte) boundary)
+        {
+            boundary = default;
+            if (Line(point) is not int line || Column(point) is not int column) { return false; }
+            if (column > 0 && program.TryProject(source, line, out int projected))
+            {
+                if (!PositionEncodingConverter.TryScalarToUtf16(program.Text, projected, column, out int length) ||
+                    !PositionEncodingConverter.TryGetLine(program.Text, projected, out int offset, out _)) { return false; }
+                column = Encoding.UTF8.GetByteCount(program.Text.Substring(offset, length));
+            }
+            boundary = (line, column);
+            return true;
+        }
+    }
+
+    private bool RestoreHint(JObject hint, string source, (int Line, int Byte) start, (int Line, int Byte) end)
+    {
+        if (Line(hint["position"]) is not int anchor || Column(hint["position"]) is not int column ||
+            !program.TryMap(anchor, out var file, out int line) || !SameFile(file, source) ||
+            (line, column).CompareTo(start) < 0 || (line, column).CompareTo(end) >= 0 ||
+            !program.TryProject(file, line, out _)) { return false; }
+        hint["position"]!["line"] = line;
+        if (hint["textEdits"] is JArray edits)
+        {
+            foreach (var edit in edits)
+            {
+                if (!RestoreEdit(edit, source, anchor)) { hint.Remove("textEdits"); break; }
+            }
+        }
+        hint.Remove("data");
+        if (hint["label"] is JArray labels)
+        {
+            foreach (var item in labels)
+            {
+                if (item is not JObject part) { continue; }
+                part.Remove("command");
+                if (part["location"] is JObject target && !RestoreLocation(target, source)) { part.Remove("location"); }
+            }
+        }
+        return true;
     }
 
     private bool RestoreLocation(JObject location, string source)
@@ -174,7 +252,9 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
 
     private static bool SameFile(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    private static int? Line(JToken? point) =>
-        point is JObject obj && obj["line"] is JValue { Type: JTokenType.Integer } value &&
-        int.TryParse(value.ToString(), out int line) && line >= 0 ? line : null;
+    private static int? Line(JToken? point) => Coordinate(point, "line");
+    private static int? Column(JToken? point) => Coordinate(point, "character");
+    private static int? Coordinate(JToken? point, string property) =>
+        point is JObject obj && obj[property] is JValue { Type: JTokenType.Integer } value &&
+        int.TryParse(value.ToString(), out int n) && n >= 0 ? n : null;
 }

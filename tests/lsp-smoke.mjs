@@ -1208,6 +1208,12 @@ async function main() {
       assert.deepEqual((target.targetSelectionRange ?? target.range).start, positionAt(headerText, "shadeShared"));
       const hover = await connection.request("textDocument/hover", { textDocument, position });
       assert.match(JSON.stringify(hover?.contents ?? null), /shadeShared/);
+      const hints = await connection.request("textDocument/inlayHint", {
+        textDocument, range: { start: { line: 0, character: 0 }, end: { line: first.text.split("\n").length - 1, character: 0 } },
+      });
+      const argument = positionAt(first.text, "shadeShared(1.0)", "shadeShared(".length);
+      assert.ok(hints.some(h => h.position.line === argument.line && h.position.character === argument.character &&
+        JSON.stringify(h.label).includes("x")), JSON.stringify(hints));
       const hasSharedCompletion = async () => completionItems(await connection.request("textDocument/completion", {
         textDocument, position: positionAt(first.text, "shadeShared"), context: { triggerKind: 1 },
       })).some(item => item.label === "shadeShared");

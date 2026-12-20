@@ -30,6 +30,82 @@ public sealed class ShaderProgramProjectionTests
     private static JToken Restore(string method, JToken result) =>
         Projection.RestoreReply(Request(method), new JObject { ["id"] = 7, ["result"] = result })["result"]!;
 
+    private static JObject HintRequest(int first, int last, int start = 0, int end = 0) => new()
+    {
+        ["method"] = "textDocument/inlayHint",
+        ["params"] = new JObject
+        {
+            ["textDocument"] = new JObject { ["uri"] = SourceUri },
+            ["range"] = new JObject
+            {
+                ["start"] = new JObject { ["line"] = first, ["character"] = start },
+                ["end"] = new JObject { ["line"] = last, ["character"] = end }
+            }
+        }
+    };
+
+    private static JObject Hint(int line, int column) => new()
+    {
+        ["position"] = new JObject { ["line"] = line, ["character"] = column }, ["label"] = "angle:"
+    };
+
+    [Fact]
+    public void HintRequestSpansDisjointSlicesButResultsStayInTheRequestedFile()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(
+            new JObject { ["text"] = "#version 460" }, new JObject { ["file"] = Entry, ["toLine"] = 1 },
+            Header, new JObject { ["file"] = Entry, ["fromLine"] = 3 }), Root, Entry)
+            .Compose(p => p == Header ? "float h;\r\n" : "f(1);\r\n// omitted\r\ng(2);\r\n");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        var request = HintRequest(0, 3);
+        var projected = Assert.IsType<JObject>(projection.ProjectRequest(request));
+        Assert.Equal(ProgramUri, (string?)projected.SelectToken("params.textDocument.uri"));
+        Assert.Equal(4, (int?)projected.SelectToken("params.range.end.line"));
+        Assert.Equal(0, (int?)projected.SelectToken("params.range.end.character"));
+        Assert.True(JToken.DeepEquals(HintRequest(0, 3), request));
+        var reply = new JObject { ["result"] = new JArray(Hint(0, 2), Hint(1, 2), Hint(2, 2), Hint(3, 2)) };
+        var result = projection.RestoreReply(request, reply);
+        Assert.True(JToken.DeepEquals(new JArray(Hint(0, 2), Hint(2, 2)), result["result"]));
+        Assert.Null(projection.ProjectRequest(HintRequest(1, 2)));
+        Assert.Null(projection.ProjectRequest(HintRequest(2, 1)));
+    }
+
+    [Fact]
+    public void HintRangeComparesScalarBoundariesToByteColumnsAndKeepsReplyBytes()
+    {
+        // The source begins /*🌊*/. Its fifth scalar ends at UTF-8 byte 8.
+        var request = HintRequest(2, 2, 5, 8);
+        Assert.NotNull(Projection.ProjectRequest(request));
+        var reply = new JObject { ["result"] = new JArray(Hint(4, 7), Hint(4, 8), Hint(4, 10), Hint(4, 11)) };
+        var restored = Projection.RestoreReply(request, reply);
+        Assert.True(JToken.DeepEquals(new JArray(Hint(2, 8), Hint(2, 10)), restored["result"]));
+    }
+
+    [Fact]
+    public void ExcludesRepeatedHintsAndDropsUnsafeEditsAndCommands()
+    {
+        var program = ShaderProgramSources.Parse(new JArray(Entry, new JObject { ["file"] = Entry, ["toLine"] = 1 }),
+            Root, Entry).Compose(_ => "x(0);\ny(1);\n");
+        var projection = new ShaderProgramProjection(program, ProgramUri);
+        Assert.Null(projection.ProjectRequest(HintRequest(0, 1)));
+        var request = HintRequest(0, 2);
+        Assert.NotNull(projection.ProjectRequest(request));
+        var hint = Hint(1, 2);
+        hint["textEdits"] = new JArray(new JObject { ["range"] = Range(0), ["newText"] = "" });
+        hint["data"] = ProgramUri;
+        hint["label"] = new JArray(new JObject
+        {
+            ["value"] = "angle:", ["command"] = new JObject { ["arguments"] = new JArray(ProgramUri) },
+            ["location"] = new JObject { ["uri"] = ProgramUri, ["range"] = Range(1) }
+        });
+        var reply = new JObject { ["result"] = new JArray(Hint(0, 2), hint, Hint(3, 2)) };
+        var mapped = Assert.Single((JArray)projection.RestoreReply(request, reply)["result"]!);
+        Assert.Null(mapped["textEdits"]);
+        Assert.Null(mapped["data"]);
+        Assert.Null(mapped.SelectToken("label[0].command"));
+        Assert.Equal(SourceUri, (string?)mapped.SelectToken("label[0].location.uri"));
+    }
+
     [Theory]
     [InlineData("hover")]
     [InlineData("signatureHelp")]

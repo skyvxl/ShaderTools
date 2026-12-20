@@ -170,7 +170,7 @@ public sealed class ShaderProgramSources
             previousEndsInLineBreak = endsInLineBreak;
         }
 
-        return new ShaderProgramText(assembled.ToString(), origins.ToArray());
+        return new ShaderProgramText(assembled.ToString(), origins.ToArray(), line);
     }
 
     private static int? ReadLineNumber(JToken? value)
@@ -244,14 +244,16 @@ public sealed class ShaderProgramText
 {
     private readonly (int Line, int Count, string FilePath, int SourceLine)[] origins;
 
-    internal ShaderProgramText(string text, (int Line, int Count, string FilePath, int SourceLine)[] origins)
+    internal ShaderProgramText(string text, (int Line, int Count, string FilePath, int SourceLine)[] origins, int lastLine)
     {
         Text = text;
+        LastLine = lastLine;
         this.origins = origins;
         HasLineDirectives = ShaderDirectives.Read(text).Any(directive => directive.Name == "line");
     }
 
     public string Text { get; }
+    internal int LastLine { get; }
 
     /// <summary>Compiler diagnostics may use logical lines even though TryMap uses physical lines.</summary>
     public bool HasLineDirectives { get; }
@@ -283,6 +285,19 @@ public sealed class ShaderProgramText
 
     public bool Contains(string absoluteFilePath) =>
         origins.Any(origin => string.Equals(origin.FilePath, absoluteFilePath, StringComparison.OrdinalIgnoreCase));
+
+    internal bool HasUniqueLine(string filePath, int firstLine, int lastLine)
+    {
+        // A line's multiplicity changes only at the start or just after the end of a slice.
+        if (TryProject(filePath, firstLine, out _)) { return true; }
+        bool Unique(int line) => line > firstLine && line <= lastLine && TryProject(filePath, line, out _);
+        foreach (var origin in origins)
+        {
+            if (string.Equals(origin.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
+                (Unique(origin.SourceLine) || Unique(origin.SourceLine + origin.Count))) { return true; }
+        }
+        return false;
+    }
 
     /// <summary>Projects a zero-based file line only when it occurs exactly once in the program.</summary>
     public bool TryProject(string absoluteFilePath, int sourceLine, out int programLine)
