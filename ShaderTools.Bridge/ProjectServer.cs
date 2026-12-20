@@ -136,6 +136,7 @@ internal sealed class ProjectServer : IDisposable
 
     public Task SetVariantAsync(JObject message, CancellationToken token)
     {
+        Dependencies.Clear();
         return WriteAsync(adapter.AdaptClientMessage(message), token);
     }
 

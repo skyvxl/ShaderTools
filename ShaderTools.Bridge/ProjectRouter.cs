@@ -291,6 +291,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     private static async Task OpenAsync(ProjectServer server, ShaderDocumentSnapshot document, string language, CancellationToken token, bool invalidateIncluders)
     {
         if (!server.OpenDocuments.Add(Key(document.Uri))) { return; }
+        server.Dependencies.Clear();
         int initialVersion = invalidateIncluders && document.Version > int.MinValue ? document.Version - 1 : document.Version;
         await server.WriteAsync(Notification("textDocument/didOpen", new JObject { ["textDocument"] = new JObject {
             ["uri"] = document.Uri, ["languageId"] = language, ["version"] = initialVersion, ["text"] = document.Text
@@ -348,12 +349,7 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                 desired = new HashSet<string>(primary, StringComparer.OrdinalIgnoreCase);
                 foreach (string uri in roots)
                 {
-                    string root = Key(uri);
-                    if (!server.Dependencies.TryGetValue(root, out var tree))
-                    {
-                        tree = await DependenciesAsync(server, uri, token).ConfigureAwait(false);
-                        server.Dependencies[root] = tree;
-                    }
+                    var tree = await DependenciesAsync(server, uri, token).ConfigureAwait(false);
                     desired.UnionWith(tree.Where(snapshots.ContainsKey));
                 }
                 bool added = false;
@@ -366,27 +362,31 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                     added = true;
                 }
                 if (!added) { break; }
-                server.Dependencies.Clear();
             }
         }
         foreach (string key in server.OpenDocuments.Where(key => !desired.Contains(key)).ToArray())
         {
             await server.WriteAsync(Notification("textDocument/didClose", new JObject { ["textDocument"] = new JObject { ["uri"] = new Uri(key).AbsoluteUri } }), token).ConfigureAwait(false);
             server.OpenDocuments.Remove(key);
-            server.Dependencies.Remove(key);
+            server.Dependencies.Clear();
         }
     }
 
     private static async Task<HashSet<string>> DependenciesAsync(ProjectServer server, string uri, CancellationToken token)
     {
+        // Refreshing variant ownership and synchronizing overlays often ask for the
+        // same tree. Only reuse successful replies until the next dependency change.
+        string root = Key(uri);
+        if (server.Dependencies.TryGetValue(root, out var cached)) { return cached; }
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var reply = await server.RequestAsync(Notification("textDocument/dependencyTree", new JObject { ["uri"] = uri }), token).ConfigureAwait(false);
-        if (reply["result"] is JObject node)
+        if (reply["error"] == null && reply["result"] is JObject node)
         {
             foreach (var url in node.Descendants().OfType<JProperty>().Where(p => p.Name == "url" && p.Value.Type == JTokenType.String))
             {
                 result.Add(Key((string)url.Value!));
             }
+            server.Dependencies[root] = result;
         }
         return result;
     }
