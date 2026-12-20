@@ -11,21 +11,38 @@ namespace ShaderTools.Core.Protocol;
 
 public static class NestedSignatureHelp
 {
+    public const int MaxSourceLength = 256 * 1024;
+
     // Signature requests use Unicode scalar columns. The syntax tree used by hover uses UTF-8 bytes.
     public static async Task<JObject> RequestAsync(JObject request, PositionEncodingConverter documents,
-        Func<JObject, Task<JObject>> send)
+        Func<JObject, Task<JObject>> send, string? program = null)
     {
         long generation = documents.DocumentGeneration;
         Task<JObject> primary = send(request);
         if (request.SelectToken("params.textDocument.uri")?.Value<string>() is not string uri ||
-            documents.GetOpenText(uri) is not string text || text.Length > 256 * 1024 ||
+            (program ?? documents.GetOpenText(uri)) is not string text || text.Length > MaxSourceLength ||
             (int?)request.SelectToken("params.position.line") is not int line || line < 0 ||
             (int?)request.SelectToken("params.position.character") is not int column || column < 0 ||
             !PositionEncodingConverter.TryScalarToUtf16(text, line, column, out int utf16) ||
             !PositionEncodingConverter.TryGetLine(text, line, out int start, out _) ||
-            ShaderCallSyntax.NestedCall(text.Substring(0, start + utf16)) is not { } call)
+            ShaderCallSyntax.SignatureCall(text, start + utf16, line) is not { } call)
         {
             return await primary.ConfigureAwait(false);
+        }
+
+        // The server can report the enclosing constructor or the unrelated length(vector) function.
+        if (call.LengthMethod)
+        {
+            JObject reply = await primary.ConfigureAwait(false);
+            if (reply["error"] != null || documents.DocumentGeneration != generation ||
+                (reply.SelectToken("result.signatures") is JArray { Count: 1 } stock &&
+                 Regex.IsMatch((string?)stock[0]?["label"] ?? "", @"^int\s+length\s*\(\s*\)$"))) { return reply; }
+            reply["result"] = new JObject
+            {
+                ["signatures"] = new JArray(new JObject { ["label"] = "int length()", ["parameters"] = new JArray() }),
+                ["activeSignature"] = 0
+            };
+            return reply;
         }
 
         int nameLine = line;

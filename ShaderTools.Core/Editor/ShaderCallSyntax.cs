@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
+using ShaderTools.Core.Preprocessing;
 
 namespace ShaderTools.Core.Editor;
 
@@ -170,10 +172,19 @@ internal sealed class ShaderCallSyntax
         return new ParameterHint(line, argument.Start - lineStarts[line], label, paddingLeft, paddingRight, identity ?? new object());
     }
 
-    internal static (string Name, int Offset, int Parameter)? NestedCall(string prefix)
+    internal static (string Name, int Offset, int Parameter, bool LengthMethod)? SignatureCall(string text, int caret, int line)
     {
+        string prefix = text.Substring(0, caret);
         List<Token> tokens = Lex(prefix, out bool inTrivia);
         if (inTrivia) { return null; }
+        int n = tokens.Count;
+        if (n >= 4 && tokens[n - 3].Text == "." && tokens[n - 2].Text == "length" && tokens[n - 1].Text == "(" &&
+            Lex(text, out _, caret, 1).FirstOrDefault()?.Text is null or ")" &&
+            HasLengthMethod(tokens, n - 4, prefix, line))
+        {
+            return ("length", tokens[n - 2].Start, 0, true);
+        }
+
         var stack = new Stack<(string Delimiter, Token? Name, int Commas)>();
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -199,7 +210,34 @@ internal sealed class ShaderCallSyntax
         }
         if (stack.Count == 0 || stack.Peek().Name == null || stack.Count(f => f.Name != null) < 2) { return null; }
         var current = stack.Peek();
-        return (current.Name!.Text, current.Name.Start, current.Commas);
+        return (current.Name!.Text, current.Name.Start, current.Commas, false);
+    }
+
+    // Only infer the GLSL method for a directly declared array, vector or matrix.
+    private static bool HasLengthMethod(List<Token> tokens, int receiver, string prefix, int line)
+    {
+        if (!tokens[receiver].Identifier || (receiver > 0 && tokens[receiver - 1].Text == ".")) { return false; }
+        string name = tokens[receiver].Text;
+        foreach (var directive in ShaderDirectives.Read(prefix))
+        {
+            if (directive.End.Line == line) { return false; }
+            if (directive.Name != "define") { continue; }
+            string macro = Regex.Match(directive.Argument, @"^\w+").Value;
+            if (macro == "length" || macro == name) { return false; }
+        }
+
+        const string vector = @"(?:[bdiu]|[iu]8|[iuf](?:16|32|64))?vec[234]";
+        const string matrix = @"(?:d|f(?:16|32|64))?mat[234](?:x[234])?";
+        bool found = false;
+        for (int i = receiver - 1; i > 0; i--)
+        {
+            if (tokens[i].Text != name || !tokens[i - 1].Identifier || IsControl(tokens[i - 1].Text)) { continue; }
+            // Don't guess which declaration is visible when the same name has conflicting types.
+            if (tokens[i + 1].Text == "(") { return false; }
+            if (tokens[i + 1].Text != "[" && !Regex.IsMatch(tokens[i - 1].Text, $"^({vector}|{matrix})$")) { return false; }
+            found = true;
+        }
+        return found;
     }
 
     private static Call ReadCall(List<Token> tokens, int open)
@@ -289,11 +327,11 @@ internal sealed class ShaderCallSyntax
 
     internal static List<Token> Lex(string text) => Lex(text, out _);
 
-    private static List<Token> Lex(string text, out bool inTrivia)
+    private static List<Token> Lex(string text, out bool inTrivia, int offset = 0, int limit = int.MaxValue)
     {
         inTrivia = false;
         List<Token> result = [];
-        for (int i = 0; i < text.Length;)
+        for (int i = offset; i < text.Length && result.Count < limit;)
         {
             if (char.IsWhiteSpace(text[i])) { i++; continue; }
             if (text[i] == '#' || (text[i] == '/' && i + 1 < text.Length && text[i + 1] == '/'))

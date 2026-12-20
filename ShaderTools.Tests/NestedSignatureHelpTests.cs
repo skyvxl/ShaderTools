@@ -6,6 +6,82 @@ namespace ShaderTools.Tests;
 
 public class NestedSignatureHelpTests
 {
+    [Theory]
+    [InlineData("buffer Swarm { vec4 points[]; }; void main(){ if (i >= uint(points.length(|)))", "uint(uint value)")]
+    [InlineData("buffer Chains { uint head[]; }; void main(){ if(i<head.length(|))", null)]
+    [InlineData("readonly buffer Snapshot { Instance entities[]; }; void main(){ if(n>=entities.length(|))", null)]
+    [InlineData("vec3 v; int n = v.length(|", "float length(vec3 v)")]
+    [InlineData("mat2 m; int n = /* 🎨 */ m . length( /*ok*/ |);", null)]
+    [InlineData("#version 460 core\nfloat values[4]; int n = values.length(| /*ok*/ );", null)]
+    public async Task EmptyLengthMethodHasNoActiveParameter(string source, string? serverLabel)
+    {
+        var request = AtCaret(source, out var docs);
+        var result = await NestedSignatureHelp.RequestAsync(request, docs, query =>
+        {
+            Assert.Equal("textDocument/signatureHelp", (string?)query["method"]);
+            return Task.FromResult(new JObject
+            {
+                ["id"] = 1, ["result"] = serverLabel == null ? null :
+                    new JObject { ["signatures"] = new JArray(new JObject { ["label"] = serverLabel }) }
+            });
+        });
+        Assert.Equal("int length()", (string?)result.SelectToken("result.signatures[0].label"));
+        Assert.Empty(Assert.IsType<JArray>(result.SelectToken("result.signatures[0].parameters")));
+        Assert.Null(result.SelectToken("result.activeParameter"));
+    }
+
+    [Theory]
+    [InlineData("vec3 v; float n = length(|v);")]
+    [InlineData("vec3 v; int n = v.length(1|);")]
+    [InlineData("vec3 v; int n = v.length(|1);")]
+    [InlineData("vec3 v; int n = v.length()|;")]
+    [InlineData("float v; int n = v.length(|);")]
+    [InlineData("vec3 v; void main(){ float v; int n = v.length(|); }")]
+    [InlineData("float v; void main(){ { vec3 v; } int n = v.length(|); }")]
+    [InlineData("vec3 v(); int n = v.length(|);")]
+    [InlineData("vec3 v; int n = object.v.length(|);")]
+    [InlineData("vec3 v; int n = v.size(|);")]
+    [InlineData("vec3 v; int n = unknown.length(|);")]
+    [InlineData("int n = .length(|);")]
+    [InlineData("vec3 v; // v.length(|")]
+    [InlineData("vec3 v; /* v.length(| */")]
+    [InlineData("#define COUNT(v) v.length(|)")]
+    [InlineData("vec3 v;\r\n#define COUNT(v) \\\r\n v.length(|)")]
+    [InlineData("#define length(x) foo(x)\nvec3 v; v.length(|);")]
+    [InlineData("vec3 v;\n#define v scalar\nv.length(|);")]
+    public async Task DoesNotInferLengthForOtherCallsOrTrivia(string source)
+    {
+        var request = AtCaret(source, out var docs);
+        var result = await NestedSignatureHelp.RequestAsync(request, docs,
+            _ => Task.FromResult(JObject.Parse("{id:1,result:null}")));
+        Assert.Equal(JTokenType.Null, result["result"]!.Type);
+    }
+
+    [Theory]
+    [InlineData("{id:1,result:{signatures:[{label:'int length()',documentation:'stock'}]}}", false)]
+    [InlineData("{id:1,error:{code:-32800}}", false)]
+    [InlineData("{id:1,result:null}", true)]
+    public async Task PreservesCorrectStaleAndFailedLengthResponses(string response, bool changed)
+    {
+        var request = AtCaret("vec3 v; v.length(|);", out var docs);
+        var result = await NestedSignatureHelp.RequestAsync(request, docs, _ =>
+        {
+            if (changed) { docs.ProcessClientMessage(new JObject { ["method"] = "workspace/didChangeConfiguration" }); }
+            return Task.FromResult(JObject.Parse(response));
+        });
+        Assert.True(JToken.DeepEquals(JObject.Parse(response), result));
+    }
+
+    private static JObject AtCaret(string source, out PositionEncodingConverter docs)
+    {
+        int caret = source.IndexOf('|');
+        docs = Open(source.Remove(caret, 1));
+        string[] lines = source[..caret].Split('\n');
+        var request = Request(lines[^1].EnumerateRunes().Count());
+        request["params"]!["position"]!["line"] = lines.Length - 1;
+        return request;
+    }
+
     [Fact]
     public async Task DoesNotRequestHoverAfterClosingTheNestedCall()
     {

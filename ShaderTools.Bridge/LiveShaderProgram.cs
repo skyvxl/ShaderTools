@@ -74,26 +74,37 @@ internal sealed class LiveShaderProgram : IDisposable
         {
             var program = await revision.Text.Value.ConfigureAwait(false);
             var projection = new ShaderProgramProjection(program, session.Uri);
-            async Task<JObject> SendAsync(JObject query)
+            async Task<JObject> SendProjectedAsync(JObject projected)
             {
                 EnsureCurrent(revision);
-                var projected = projection.ProjectRequest(query);
-                if (projected == null) { return await fallback(query).ConfigureAwait(false); }
+                string? method = (string?)projected["method"];
                 var pending = session.RequestAsync(projected, lifetime.Token);
                 // Queue symbols alongside the first query only when a prototype is possible.
-                var index = (string?)query["method"] is "textDocument/definition" or "textDocument/hover" or "textDocument/completion"
+                var index = method is "textDocument/definition" or "textDocument/hover" or "textDocument/completion"
                     ? revision.ForwardFunctions.Value : null;
                 var response = await pending.ConfigureAwait(false);
                 if (index != null && response["error"] == null &&
-                    ((string?)query["method"] == "textDocument/completion" || response["result"] is JArray { Count: 0 } or { Type: JTokenType.Null }))
+                    (method == "textDocument/completion" || response["result"] is JArray { Count: 0 } or { Type: JTokenType.Null }))
                 {
                     (await index.ConfigureAwait(false))?.Supplement(projected, response);
                 }
-                return projection.RestoreReply(query, response);
+                return response;
             }
-            reply = (string?)request["method"] == "textDocument/signatureHelp"
-                ? await NestedSignatureHelp.RequestAsync(request, documents, SendAsync).ConfigureAwait(false)
-                : await SendAsync(request).ConfigureAwait(false);
+            async Task<JObject> SendAsync(JObject query)
+            {
+                var projected = projection.ProjectRequest(query);
+                if (projected == null) { return await fallback(query).ConfigureAwait(false); }
+                return projection.RestoreReply(query, await SendProjectedAsync(projected).ConfigureAwait(false));
+            }
+            if ((string?)request["method"] == "textDocument/signatureHelp")
+            {
+                // A buffer declaration may live in a different source. For large programs
+                // keep the existing per-file analysis and project each query separately.
+                reply = program.Text.Length <= NestedSignatureHelp.MaxSourceLength && projection.ProjectRequest(request) is { } signature
+                    ? await NestedSignatureHelp.RequestAsync(signature, documents, SendProjectedAsync, program.Text).ConfigureAwait(false)
+                    : await NestedSignatureHelp.RequestAsync(request, documents, SendAsync).ConfigureAwait(false);
+            }
+            else { reply = await SendAsync(request).ConfigureAwait(false); }
         }
         EnsureCurrent(revision);
         return reply;

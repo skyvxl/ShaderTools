@@ -834,6 +834,51 @@ async function main() {
     assert.ok(signature.signatures.some((item) => item.label.includes("computeLocal")), "local function signature missing");
   });
 
+  await runTest("GLSL array length has no parameters even inside a uint constructor", async () => {
+    if (options.serverOnly) throw new SkipTest("method signature recovery is provided by the Bridge");
+    const file = path.join(shaderDirectory, "length.comp");
+    const text = [
+      "#version 460 core",
+      "layout(local_size_x=1) in;",
+      "layout(std430,binding=0) buffer Swarm { vec4 points[]; };",
+      "void main() {",
+      "  int n = points.length();",
+      "  /* 🌍 */ uint count = uint(points.length());",
+      "  float distance = length(vec3(1.0));",
+      "}",
+    ].join("\r\n");
+    openDocument(file, "shader-tools-glsl", 1, text);
+    try {
+      const signature = (prefix, source = text) => connection.request("textDocument/signatureHelp", {
+        textDocument: { uri: uriFor(file) }, position: positionAt(source, prefix, prefix.length),
+        context: { triggerKind: 1, isRetrigger: false },
+      });
+      for (const prefix of ["points.length(", "uint(points.length("]) {
+        const help = await signature(prefix);
+        assert.deepEqual(help?.signatures?.map(s => s.label.trim()), ["int length()"]);
+        assert.deepEqual(help.signatures[0].parameters, []);
+      }
+      const free = await signature("distance = length(");
+      assert.ok(free?.signatures?.some(s => /\blength\s*\(/.test(s.label) && s.parameters?.length === 1), JSON.stringify(free));
+
+      // Some engines supply the buffer declaration separately from the compute entry point.
+      const start = text.indexOf("void main");
+      const body = text.slice(start);
+      writeFileSync(file, body);
+      connection.notify("textDocument/didChange", {
+        textDocument: { uri: uriFor(file), version: 2 }, contentChanges: [{ text: body }],
+      });
+      activeVariant = { url: uriFor(file), shadingLanguage: "Glsl", entryPoint: "main", stage: "compute", defines: {}, includes: [] };
+      connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: activeVariant, sources: [{ text: text.slice(0, start) }, file] });
+      const split = await signature("uint(points.length(", body);
+      assert.equal(split?.signatures?.[0]?.label, "int length()");
+    } finally {
+      if (activeVariant) connection.notify("textDocument/didChangeShaderVariant", { shaderVariant: null });
+      activeVariant = null;
+      closeDocument(file);
+    }
+  });
+
   await runTest("parameter hints update call sites after signature edits and survive unfinished code", async () => {
     const hintsPath = path.join(shaderDirectory, "parameter hints.frag.glsl");
     const original = [
