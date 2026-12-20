@@ -20,6 +20,7 @@ public sealed class ProgramCatalogTests : IDisposable
         string shared = Path.Combine(workspace, "engine", "shared.glsl");
         string tail = Path.Combine(workspace, "engine", "tail.glsl");
         Assert.Equal(entryFile, variant.FilePath);
+        Assert.Equal(Path.Combine(workspace, "engine", VariantCatalog.FileName), variant.CatalogPath);
         Assert.Equal("fragment", variant.Stage);
         Assert.Equal(Path.Combine(workspace, "include"), Assert.Single(variant.Includes));
         Assert.Equal("8u", variant.Defines["BAND_COUNT"]);

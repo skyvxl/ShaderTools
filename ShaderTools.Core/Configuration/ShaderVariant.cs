@@ -19,7 +19,8 @@ public sealed class ShaderVariant
         IReadOnlyList<string> includes,
         string shadingLanguage,
         bool canExport,
-        ShaderProgramSources? sources = null)
+        ShaderProgramSources? sources = null,
+        string? catalogPath = null)
     {
         Name = name;
         FilePath = filePath;
@@ -29,12 +30,15 @@ public sealed class ShaderVariant
         Includes = includes;
         _shadingLanguage = shadingLanguage;
         Sources = sources;
+        CatalogPath = catalogPath;
         CanExport = canExport && sources == null;
     }
 
     public string Name { get; }
 
     public string FilePath { get; }
+
+    public string? CatalogPath { get; }
 
     public string EntryPoint { get; }
 
@@ -45,6 +49,12 @@ public sealed class ShaderVariant
     public IReadOnlyList<string> Includes { get; }
 
     public ShaderProgramSources? Sources { get; }
+
+    public bool IsSameProgram(ShaderVariant? other) =>
+        Sources != null && other?.Sources != null &&
+        string.Equals(CatalogPath, other.CatalogPath, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(FilePath, other.FilePath, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(Name, other.Name, StringComparison.OrdinalIgnoreCase);
 
     public bool CanCheckProgram => _shadingLanguage == "Glsl" && EntryPoint == "main" &&
         (Stage ?? VariantCatalog.InferProgramStage(FilePath)) != null;

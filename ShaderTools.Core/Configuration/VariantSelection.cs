@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,9 +9,18 @@ namespace ShaderTools.Core.Configuration;
 
 public sealed class VariantSelection
 {
+    public const int MaxPrograms = 8;
+
     public VariantSelection(ShaderVariant? active)
     {
         Active = active;
+        Programs = active?.Sources == null ? Array.Empty<ShaderVariant>() : Array.AsReadOnly(new[] { active });
+    }
+
+    private VariantSelection(List<ShaderVariant> programs)
+    {
+        Programs = programs.AsReadOnly();
+        Active = programs.LastOrDefault();
     }
 
     private VariantSelection(ShaderVariant active, VariantSelection previous, bool temporary) : this(active)
@@ -20,8 +30,72 @@ public sealed class VariantSelection
     }
 
     public ShaderVariant? Active { get; }
+    public IReadOnlyList<ShaderVariant> Programs { get; }
     public VariantSelection? Previous { get; }
     public bool IsTemporary { get; }
+
+    public bool IsProgramActive(ShaderVariant entry) => Programs.Any(entry.IsSameProgram);
+
+    // An entry owns its own document. The last explicit activation decides shared sources.
+    public ShaderVariant? ForSource(string filePath) =>
+        Programs.FirstOrDefault(program => string.Equals(program.FilePath, filePath, StringComparison.OrdinalIgnoreCase)) ??
+        Programs.LastOrDefault(program => program.Sources!.Files.Contains(filePath, StringComparer.OrdinalIgnoreCase));
+
+    public VariantSelection Activate(ShaderVariant? variant)
+    {
+        if (variant?.Sources == null) { return new VariantSelection(variant); }
+        var programs = Programs.Where(program =>
+            !string.Equals(program.FilePath, variant.FilePath, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (programs.Count >= MaxPrograms)
+        {
+            throw new InvalidOperationException($"Up to {MaxPrograms} shader programs can run at once. Deactivate a program before activating another.");
+        }
+        programs.Add(variant);
+        return new VariantSelection(programs);
+    }
+
+    public VariantSelection Deactivate(ShaderVariant variant)
+    {
+        var remaining = Programs.Where(program => !program.IsSameProgram(variant)).ToList();
+        return remaining.Count == Programs.Count ? this : new VariantSelection(remaining);
+    }
+
+    public VariantSelection RefreshPrograms(string catalogPath, IReadOnlyList<ShaderVariant> catalog)
+    {
+        var programs = new List<ShaderVariant>();
+        foreach (var program in Programs)
+        {
+            var updated = string.Equals(program.CatalogPath, catalogPath, StringComparison.OrdinalIgnoreCase)
+                ? catalog.FirstOrDefault(program.IsSameProgram)
+                : program;
+            if (updated != null) { programs.Add(updated); }
+        }
+        return Programs.SequenceEqual(programs) ? this : new VariantSelection(programs);
+    }
+
+    public JObject ToProtocol(string? refreshCatalog = null)
+    {
+        JObject Encode(ShaderVariant? variant)
+        {
+            var parameters = new JObject { ["shaderVariant"] = variant == null ? JValue.CreateNull() : variant.ToProtocol() };
+            if (variant?.Sources != null)
+            {
+                parameters["sources"] = variant.Sources.ToJson();
+                if (refreshCatalog != null && string.Equals(variant.CatalogPath, refreshCatalog, StringComparison.OrdinalIgnoreCase))
+                {
+                    parameters["refresh"] = true;
+                }
+            }
+            return parameters;
+        }
+
+        var result = Encode(Active);
+        if (Programs.Count > 1)
+        {
+            result["otherPrograms"] = new JArray(Programs.Take(Programs.Count - 1).Select(Encode));
+        }
+        return result;
+    }
 
     public static bool IsInactive(JToken? report, int line)
     {

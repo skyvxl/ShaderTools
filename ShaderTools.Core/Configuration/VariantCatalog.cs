@@ -268,7 +268,8 @@ public static class VariantCatalog
             new ReadOnlyCollection<string>(includes),
             language,
             canExport,
-            sources);
+            sources,
+            catalogPath);
     }
 
     private static string? NormalizeStage(JToken? token, string filePath, string propertyPath)
