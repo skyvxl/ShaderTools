@@ -44,6 +44,26 @@ public sealed class ShaderFieldDefinitionTests
     }
 
     [Theory]
+    [InlineData("in")]
+    [InlineData("out")]
+    [InlineData("uniform")]
+    [InlineData("buffer")]
+    public void ResolvesRepeatedIndexedInterfaceAccess(string storage)
+    {
+        string source = storage + " Vertex { vec3 normal; vec2 uv; } v[3]; void main(){ vec4 a=vec4(0,v[i].normal); vec2 b=v[i].uv; }";
+        AssertTarget(source, "v[i].uv", "uv", "uv;");
+    }
+
+    [Fact]
+    public void ResolvesGlobalConstantArrayButDeclinesShadowedUses()
+    {
+        const string global = "const vec2 corners[2] = vec2[](vec2(0),vec2(1)); ";
+        AssertTarget(global + "void main(){ vec2 p=corners[gl_VertexID]; }", "corners[gl_VertexID]", "corners", "corners[2]");
+        string shadow = global + "void main(){ vec2 a, corners[4]; vec2 p=corners[1]; }";
+        Assert.Empty(Resolve(shadow, shadow.LastIndexOf("corners", StringComparison.Ordinal))["result"]!);
+    }
+
+    [Theory]
     [InlineData("struct Item{vec4 pos;}; void f(){ Item item; { vec4 item; item.pos; } }")]
     [InlineData("struct Item{vec4 pos;}; void f(){ Item item; } void g(){item.pos;}")]
     [InlineData("struct Item{vec4 pos;}; void f(){ Item item[2]; item.pos; }")]

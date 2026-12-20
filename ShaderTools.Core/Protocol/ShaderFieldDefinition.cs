@@ -93,7 +93,7 @@ public static class ShaderFieldDefinition
                 owner[i] = scope;
                 if (At(i) == "{")
                 {
-                    if (scope == -1 && Id(i - 1) && At(i - 2) is "buffer" or "struct") { blocks.Add(i); }
+                    if (scope == -1 && Id(i - 1) && At(i - 2) is "buffer" or "struct" or "in" or "out" or "uniform") { blocks.Add(i); }
                     scope = i;
                 }
                 else if (At(i) == "}")
@@ -126,7 +126,7 @@ public static class ShaderFieldDefinition
             string name = At(receiver);
             foreach (int block in blocks)
             {
-                if (end[block] >= receiver || At(block - 2) != "buffer") { continue; }
+                if (end[block] >= receiver || At(block - 2) == "struct") { continue; }
                 int instance = end[block] + 1;
                 if (At(instance) == name && member && DeclarationRank(instance) == indices)
                 {
@@ -147,6 +147,13 @@ public static class ShaderFieldDefinition
             for (int i = 0; i < receiver; i++)
             {
                 if (At(i) != name || i == declaration || At(i - 1) == ".") { continue; }
+                if (!member && owner[i] == -1 && At(i - 2) == "const" && Id(i - 1) &&
+                    At(i - 3) is "" or ";" or "}" && At(receiver + 1) == "[" && DeclarationRank(i) > 0)
+                {
+                    if (declaration >= 0) { return null; }
+                    declaration = i;
+                    continue;
+                }
                 if (owner[i] == owner[receiver] && member && Id(i - 1) &&
                     At(i - 2) is "{" or ";" && DeclarationRank(i) == indices)
                 {
@@ -156,7 +163,8 @@ public static class ShaderFieldDefinition
                     continue;
                 }
                 // Bare expression uses cannot introduce a declaration.
-                if (At(i - 1) == "," && At(i + 1) == ".") { continue; }
+                if (At(i - 1) == "," && (At(i + 1) == "." ||
+                    (At(i + 1) == "[" && At(i + 3) == "]" && At(i + 4) == "."))) { continue; }
                 if (At(i - 1) is "(" or "=" or "+" or "-" or ">" or "<" &&
                     At(i + 1) is "." or "[") { continue; }
                 return null;
