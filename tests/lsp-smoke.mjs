@@ -1293,6 +1293,18 @@ async function main() {
     assert.match(afterPaste, /float x = 1\.;\r\n  x \+= 2\.;\r\n\}\r\n$/);
     await replaceBuffer(3, afterPaste);
     assert.deepEqual(await rangeRequest(), [], "formatting an unchanged range should not edit the buffer");
+    const headers = '#include "paint.glsl"\n#include "display.glsl"\n';
+    const protectedBlock = "//clang-format off\nfloat     x=1.;\n//clang-format on\n";
+    const source = headers + protectedBlock + "void main(){float y=2.;}\n";
+    await replaceBuffer(4, source);
+    const safeEdits = await connection.request("textDocument/formatting", {
+      textDocument: { uri: uriFor(formattingPath) },
+      options: { tabSize: 4, insertSpaces: true },
+    });
+    assert.equal(safeEdits.length, 1);
+    const safe = applyEdit(source, safeEdits[0]);
+    assert.ok(safe.startsWith(headers + protectedBlock), "formatter changed include order or disabled lines");
+    assert.match(safe, /float y = 2\.;/);
     closeDocument(formattingPath);
   });
 

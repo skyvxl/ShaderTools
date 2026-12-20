@@ -58,7 +58,9 @@ namespace ShaderTools.Bridge
             var adapter = new ProtocolAdapter(root,
                 workspace => configurations.LoadWorkspace(string.IsNullOrEmpty(workspace) ? configurationRoot : workspace).Settings,
                 Log, configurations.LoadDocument, compilationRoot: router.CompilationRoot);
-            var relay = new LspRelay(adapter, Log, positions: documents, serverWriter: serverWriter);
+            string? formatter = formatDirectory == null ? null : Path.Combine(formatDirectory, "clang-format.exe");
+            var relay = new LspRelay(adapter, Log, positions: documents, serverWriter: serverWriter,
+                formatter: File.Exists(formatter) ? formatter : null, onFormatterStarted: job.Add);
             Task monitor = MonitorParentAsync(arguments, lifetime);
             using Stream input = Console.OpenStandardInput();
             using Stream output = Console.OpenStandardOutput();

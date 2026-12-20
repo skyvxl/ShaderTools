@@ -47,6 +47,38 @@ public sealed class FormattingTests : IDisposable
     }
 
     [ClangFormatFact]
+    public async Task PreservesShaderIncludeOrderAndDuplicates()
+    {
+        const string headers = "#include \"paint.glsl\"\n#include \"display.glsl\"\n#include \"paint.glsl\"\n";
+        string formatted = await Format(Path.Combine(directory, "test.frag"), headers + "void main(){}\n");
+        Assert.StartsWith(headers, formatted);
+        Assert.Contains("void main() {", formatted);
+    }
+
+    [ClangFormatFact]
+    public async Task AcceptsCompactAndStandardFormatMarkersWithoutRewritingThem()
+    {
+        const string block = "//clang-format off\r\nfloat   a=1.;\r\n//clang-format on\r\n";
+        const string standard = "// clang-format off\r\nfloat   b=2.;\r\n// clang-format on\r\n";
+        string path = Path.Combine(directory, "markers.comp");
+        string text = block + "float c=3.;\r\n" + standard + "float d=4.;\r\n";
+        string formatted = await Format(path, text);
+        Assert.Equal(block + "float c = 3.;\r\n" + standard + "float d = 4.;\r\n", formatted);
+        Assert.Equal(formatted, await Format(path, formatted));
+    }
+
+    [ClangFormatFact]
+    public async Task FormatsSelectionsAfterCompactMarkersAtUtf8Offsets()
+    {
+        const string block = "// Цвет 😀\n//clang-format off\nfloat     a=1.;\n//clang-format on\n";
+        const string next = "float b=2.;";
+        string path = Path.Combine(directory, "range.hlsl");
+        string text = block + next + "\nfloat c=3.;\n";
+        Assert.Equal(text, await Format(path, text, block.IndexOf("float", StringComparison.Ordinal), 6));
+        Assert.Equal(block + "float b = 2.;\nfloat c=3.;\n", await Format(path, text, block.Length, next.Length));
+    }
+
+    [ClangFormatFact]
     public async Task FormatsHlslIncludesAndSemantics()
     {
         const string text = "float4 tint(float3 color : COLOR0) : SV_Target0 {return float4(color,1.0);}\n";

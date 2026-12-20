@@ -1,11 +1,58 @@
 using Newtonsoft.Json.Linq;
 using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ShaderTools.Core.Protocol;
 
 internal static class FormattingEdits
 {
-    // shader-sense 1.6.2 returns all of clang-format's stdout even for a range request.
+    // VS sends UTF-16 ranges. Capture the document before queuing work so a later
+    // didChange cannot make us apply the range to a different snapshot.
+    internal static async Task<LocalShaderResult> FormatAsync(JObject request, PositionEncodingConverter documents,
+        string executable, Action<Process>? onStarted, CancellationToken token)
+    {
+        if (!Uri.TryCreate((string?)request.SelectToken("params.textDocument.uri"), UriKind.Absolute, out Uri file) ||
+            !file.IsFile || documents.GetDocumentVersion(file.AbsoluteUri) is not int version ||
+            documents.GetOpenText(file.AbsoluteUri) is not string text)
+        {
+            throw new InvalidOperationException("Open a shader before formatting it.");
+        }
+
+        int? start = null, length = null;
+        if ((string?)request["method"] == "textDocument/rangeFormatting")
+        {
+            JToken? selection = request.SelectToken("params.range");
+            start = Offset(selection?["start"]);
+            length = Offset(selection?["end"]) - start;
+        }
+        string result = await Task.Run(() => ClangFormatter.FormatAsync(executable, file.LocalPath, text,
+            token, start, length, onStarted), token).ConfigureAwait(false);
+        if (documents.GetDocumentVersion(file.AbsoluteUri) != version || documents.GetOpenText(file.AbsoluteUri) != text)
+        {
+            throw new InvalidOperationException("The shader changed during formatting.");
+        }
+
+        JArray edits = new JArray();
+        if (result != text)
+        {
+            edits.Add(CreateEdit(text, result));
+        }
+        return new LocalShaderResult(edits);
+
+        int Offset(JToken? point)
+        {
+            if ((int?)point?["line"] is int line && line >= 0 && (int?)point?["character"] is int column &&
+                column >= 0 && PositionEncodingConverter.TryGetLine(text, line, out int offset, out int count) && column <= count)
+            {
+                return offset + column;
+            }
+            throw new ArgumentException("Invalid shader formatting range.");
+        }
+    }
+
+    // The server can return all of clang-format's stdout even for a range request.
     // Replacing the entire buffer on paste can move the viewport and invalidate tracking points.
     internal static void TrimWholeDocumentEdit(JArray edits, string original)
     {
@@ -25,14 +72,19 @@ internal static class FormattingEdits
         }
 
         string formatted = edit.Value<string>("newText")!;
-        int start = 0;
-        int commonLength = Math.Min(original.Length, formatted.Length);
-        while (start < commonLength && original[start] == formatted[start]) { start++; }
-        if (start == original.Length && start == formatted.Length)
+        if (original == formatted)
         {
             edits.Clear();
             return;
         }
+        edits[0] = CreateEdit(original, formatted);
+    }
+
+    private static JObject CreateEdit(string original, string formatted)
+    {
+        int start = 0;
+        int commonLength = Math.Min(original.Length, formatted.Length);
+        while (start < commonLength && original[start] == formatted[start]) { start++; }
         if (SplitsPair(original, start) || SplitsPair(formatted, start)) { start--; }
 
         int oldEnd = original.Length, newEnd = formatted.Length;
@@ -45,9 +97,15 @@ internal static class FormattingEdits
 
         var first = PositionAt(original, start);
         var last = PositionAt(original, oldEnd);
-        range["start"] = new JObject { ["line"] = first.Line, ["character"] = first.Column };
-        range["end"] = new JObject { ["line"] = last.Line, ["character"] = last.Column };
-        edit["newText"] = formatted.Substring(start, newEnd - start);
+        return new JObject
+        {
+            ["range"] = new JObject
+            {
+                ["start"] = new JObject { ["line"] = first.Line, ["character"] = first.Column },
+                ["end"] = new JObject { ["line"] = last.Line, ["character"] = last.Column },
+            },
+            ["newText"] = formatted.Substring(start, newEnd - start)
+        };
     }
 
     private static bool SplitsPair(string text, int offset) =>

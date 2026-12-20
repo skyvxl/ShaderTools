@@ -18,6 +18,8 @@ namespace ShaderTools.Core.Protocol
         private readonly RequestLifetime requests;
         private readonly RequestLimits limits;
         private readonly LocalShaderFeatures localFeatures;
+        private readonly string? formatter;
+        private readonly Action<System.Diagnostics.Process>? onFormatterStarted;
         private readonly SemaphoreSlim localWorkers = new SemaphoreSlim(2, 2);
         private readonly Action<string> log;
         private readonly TaskCompletionSource<bool> transportFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -25,10 +27,13 @@ namespace ShaderTools.Core.Protocol
         private volatile bool clientExit;
 
         public LspRelay(ProtocolAdapter adapter, Action<string>? log = null, RequestLimits? limits = null,
-            PositionEncodingConverter? positions = null, SemaphoreSlim? serverWriter = null)
+            PositionEncodingConverter? positions = null, SemaphoreSlim? serverWriter = null,
+            string? formatter = null, Action<System.Diagnostics.Process>? onFormatterStarted = null)
         {
             this.serverWriter = serverWriter ?? new SemaphoreSlim(1, 1);
             this.adapter = adapter;
+            this.formatter = formatter;
+            this.onFormatterStarted = onFormatterStarted;
             this.positions = positions ?? new PositionEncodingConverter();
             this.log = log ?? (_ => { });
             this.limits = limits ?? new RequestLimits();
@@ -88,7 +93,9 @@ namespace ShaderTools.Core.Protocol
                 }
 
                 fileUris.NormalizeIncoming(message);
-                if (message["id"] != null && message["method"] != null && !requests.TryBegin(message, out JObject? rejected, !localFeatures.Handles(message)))
+                bool format = formatter != null && (string?)message["method"] is "textDocument/formatting" or "textDocument/rangeFormatting";
+                bool local = format || localFeatures.Handles(message);
+                if (message["id"] != null && message["method"] != null && !requests.TryBegin(message, out JObject? rejected, !local))
                 {
                     if (rejected != null)
                     {
@@ -103,12 +110,12 @@ namespace ShaderTools.Core.Protocol
                     clientExit = true;
                 }
 
-                if (message["id"] != null && localFeatures.Handles(message))
+                if (message["id"] != null && local)
                 {
                     PendingRequest? localRequest = requests.Find(message["id"]!);
                     if (localRequest != null)
                     {
-                        Observe(HandleLocalAsync(message, localRequest, clientOutput, token));
+                        Observe(HandleLocalAsync(message, localRequest, clientOutput, token, format));
                     }
 
                     continue;
@@ -300,7 +307,7 @@ namespace ShaderTools.Core.Protocol
             }
         }
 
-        private async Task HandleLocalAsync(JObject message, PendingRequest request, Stream clientOutput, CancellationToken token)
+        private async Task HandleLocalAsync(JObject message, PendingRequest request, Stream clientOutput, CancellationToken token, bool format)
         {
             JToken id = message["id"]!;
             if (!localWorkers.Wait(0))
@@ -315,7 +322,9 @@ namespace ShaderTools.Core.Protocol
             try
             {
                 using CancellationTokenSource work = CancellationTokenSource.CreateLinkedTokenSource(token, request.Cancellation);
-                LocalShaderResult result = await Task.Run(() => localFeatures.Execute(message, work.Token), work.Token).ConfigureAwait(false);
+                LocalShaderResult result = format
+                    ? await FormattingEdits.FormatAsync(message, positions, formatter!, onFormatterStarted, work.Token).ConfigureAwait(false)
+                    : await Task.Run(() => localFeatures.Execute(message, work.Token), work.Token).ConfigureAwait(false);
                 if (requests.CompleteLocal(request) == null)
                 {
                     return;
@@ -328,7 +337,8 @@ namespace ShaderTools.Core.Protocol
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested || request.Cancellation.IsCancellationRequested) { }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException
+                or TimeoutException or System.ComponentModel.Win32Exception)
             {
                 if (requests.CompleteLocal(request) != null)
                 {

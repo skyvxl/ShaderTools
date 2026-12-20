@@ -81,7 +81,7 @@ namespace ShaderTools.Bridge
             {
                 throw new Win32Exception(
                     Marshal.GetLastWin32Error(),
-                    "Cannot contain shader-language-server in the Shader Tools process job.");
+                    "Cannot add the child process to the Shader Tools process job.");
             }
         }
 
