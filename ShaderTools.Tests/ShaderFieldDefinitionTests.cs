@@ -30,6 +30,95 @@ public sealed class ShaderFieldDefinitionTests
         AssertTarget(Entities, use, word, declaration);
     }
 
+    private const string Scene = """
+        struct ObjectData { mat4 world, local; uvec4 mesh; };
+        struct Triangle { vec4 a, b, c; };
+        layout(std430) buffer Objects { ObjectData objects[]; };
+        layout(std430) buffer Faces { Triangle triangles[]; };
+        void main() {
+            ObjectData o = objects[0];
+            Triangle tri = triangles[o.mesh.y];
+            vec4 world = o.world * (true ? tri.a : (false ? tri.b : tri.c));
+            mat4 m = /* 🎨 */ o.local;
+        }
+        """;
+
+    [Theory]
+    [InlineData("tri.b", "b", "b, c")]
+    [InlineData("tri.c", "c", "c;")]
+    [InlineData("o.local", "local", "local;")]
+    public void EarlierUsesInSubscriptsAndTernariesDoNotHideAField(string use, string field, string declaration) =>
+        AssertTarget(Scene, use, field, declaration);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlyUnusedDefinesPermitLocalSsboLookup(bool assembled)
+    {
+        string source = "#define UNSAMPLED 1\n" + Scene;
+        int use = source.IndexOf("triangles[o", StringComparison.Ordinal);
+        foreach (var name in new[] { "QUALITY", "triangles", "Triangle", "mesh", "QUALITY" })
+        {
+            var reply = Resolve(source, use, assembled, defines: new JObject { [name] = "1" });
+            if (name == "QUALITY") { Assert.Equal(4, Assert.Single(DefinitionLocation.Read(reply["result"])).Line); }
+            else { Assert.Empty(reply["result"]!); }
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(false, "lo")]
+    [InlineData(true, "local")]
+    public void MemberCompletionExcludesUnrelatedLocalsAndKeepsCompilerDetails(bool assembled, string prefix)
+    {
+        string source = Scene.Replace("o.local;", "o." + prefix + ";");
+        int caret = source.LastIndexOf("o.", StringComparison.Ordinal) + 2 + prefix.Length;
+        var original = new JArray(
+            new JObject { ["label"] = "world", ["labelDetails"] = new JObject { ["description"] = "vec4 world" } },
+            new JObject { ["label"] = "mesh", ["labelDetails"] = new JObject { ["description"] = "uvec4 ObjectData::mesh" },
+                ["documentation"] = "Native docs" },
+            new JObject { ["label"] = "while" });
+        var items = (JArray)Resolve(source, caret, assembled, "completion", original)["result"]!;
+        Assert.Equal(["world", "local", "mesh"], items.Select(x => (string)x["label"]!));
+        Assert.Equal("mat4 ObjectData::world", (string?)items[0].SelectToken("labelDetails.description"));
+        Assert.Equal("mat4 ObjectData::local", (string?)items[1].SelectToken("labelDetails.description"));
+        Assert.Equal("Native docs", (string?)items[2]["documentation"]);
+    }
+
+    [Fact]
+    public void MemberCompletionPreservesTheIncompleteListFlag()
+    {
+        int caret = Scene.IndexOf("o.local", StringComparison.Ordinal) + 2;
+        var original = new JObject { ["isIncomplete"] = true, ["items"] = new JArray() };
+        var list = Resolve(Scene, caret, true, "completion", original)["result"]!;
+        Assert.True((bool)list["isIncomplete"]!);
+        Assert.Equal(["world", "local", "mesh"], list["items"]!.Select(x => (string)x["label"]!));
+    }
+
+    [Fact]
+    public void MissingHoverUsesTheFieldDeclarationAndTheUtf16ReferenceRange()
+    {
+        int use = Scene.IndexOf("o.local", StringComparison.Ordinal) + 2;
+        var result = Resolve(Scene, use, true, "hover")["result"]!;
+        Assert.Contains("mat4 ObjectData::local", (string?)result.SelectToken("contents.value"));
+        Assert.DoesNotContain("this file", (string?)result.SelectToken("contents.value"));
+        Assert.Equal(use - Scene.LastIndexOf('\n', use) - 1, (int)result.SelectToken("range.start.character")!);
+        var native = new JObject { ["contents"] = "From compiler" };
+        Assert.Same(native, Resolve(Scene, use, true, "hover", native)["result"]);
+    }
+
+    [Theory]
+    [InlineData("#if 0\n", "\n#endif")]
+    [InlineData("#define local world\n", "")]
+    [InlineData("struct ObjectData { int local; };\n", "")]
+    public void UncertainTypeOrMacroLeavesCompletionUntouched(string before, string after)
+    {
+        string source = before + Scene + after;
+        int caret = source.LastIndexOf("o.", StringComparison.Ordinal) + 2;
+        var native = new JArray(new JObject { ["label"] = "test" });
+        Assert.Same(native, Resolve(source, caret, false, "completion", native)["result"]);
+    }
+
     [Fact]
     public void IndexesNamedBlockInstancesAndStructArrayReceivers()
     {
@@ -127,7 +216,8 @@ public sealed class ShaderFieldDefinitionTests
         Assert.Equal(expected - prefix.LastIndexOf('\n') - 1, result.Character);
     }
 
-    private static JObject Resolve(string source, int offset, bool assembled = false)
+    private static JObject Resolve(string source, int offset, bool assembled = false, string method = "definition",
+        JToken? result = null, JObject? defines = null)
     {
         const string uri = "file:///C:/project/entities.comp";
         var converter = new PositionEncodingConverter();
@@ -138,7 +228,7 @@ public sealed class ShaderFieldDefinitionTests
         });
         var request = new JObject
         {
-            ["id"] = 1, ["method"] = "textDocument/definition",
+            ["id"] = 1, ["method"] = "textDocument/" + method,
             ["params"] = new JObject
             {
                 ["textDocument"] = new JObject { ["uri"] = uri },
@@ -150,9 +240,9 @@ public sealed class ShaderFieldDefinitionTests
             }
         };
         converter.ProcessClientMessage(request);
-        var reply = new JObject { ["id"] = 1, ["result"] = new JArray() };
-        if (assembled) { ShaderFieldDefinition.TryResolve(request, reply, source); }
-        else { ShaderFieldDefinition.TryResolve(request, reply, converter, converter.DocumentGeneration); }
+        var reply = new JObject { ["id"] = 1, ["result"] = result ?? new JArray() };
+        if (assembled) { ShaderFieldDefinition.TryResolve(request, reply, source, defines); }
+        else { ShaderFieldDefinition.TryResolve(request, reply, converter, converter.DocumentGeneration, defines); }
         converter.ProcessServerMessage(reply);
         return reply;
     }

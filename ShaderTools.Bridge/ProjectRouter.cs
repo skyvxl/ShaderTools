@@ -213,8 +213,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
                     ShaderMacroDefinition.RequestAsync(message, documents, owner.RequestAsync, lifetime.Token),
                 _ => owner.RequestAsync(message, lifetime.Token)
             };
-            bool localFields = glsl && method == "textDocument/definition" &&
-                owner != variantServer && owner.Settings["defines"] is not JObject { HasValues: true } &&
+            bool localFields = glsl && method is "textDocument/definition" or "textDocument/hover" or "textDocument/completion" &&
+                owner != variantServer &&
                 string.IsNullOrEmpty((string?)owner.Settings.SelectToken("glsl.preamble"));
             _ = ForwardAsync(message, responseTask, owner, key, localFields);
         }
@@ -717,7 +717,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
     {
         try
         {
-            long generation = (string?)request["method"] == "textDocument/definition" ? documents.DocumentGeneration : -1;
+            bool definition = (string?)request["method"] == "textDocument/definition";
+            long generation = definition || localFields ? documents.DocumentGeneration : -1;
             JObject reply = await operation.ConfigureAwait(false);
             reply["id"] = request["id"]!.DeepClone();
             if ((document != null && live.ForRequest(document, (string)request["method"]!) != program) ||
@@ -727,8 +728,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             }
             else if (generation >= 0)
             {
-                LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, generation);
-                if (localFields) { ShaderFieldDefinition.TryResolve(request, reply, documents, generation); }
+                if (definition) { LocalShaderFeatures.TryIncludeDefinition(request, reply, documents, generation); }
+                if (localFields) { ShaderFieldDefinition.TryResolve(request, reply, documents, generation, owner!.Settings["defines"] as JObject); }
             }
             Publish(reply);
         }

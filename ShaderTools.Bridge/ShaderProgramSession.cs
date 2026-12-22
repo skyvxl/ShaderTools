@@ -73,7 +73,7 @@ internal sealed class ShaderProgramSession : IDisposable
 
     public string Uri { get; }
     public bool IsStopped => server?.IsStopped == true;
-    public bool HasDefines => settings["defines"] is JObject { HasValues: true };
+    public JObject? Defines => settings["defines"] as JObject;
     public IReadOnlyList<string> Files => parts.Files;
     public bool MayInclude(string file, bool newFile)
     {

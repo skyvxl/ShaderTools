@@ -108,10 +108,10 @@ internal sealed class LiveShaderProgram : IDisposable
                 {
                     (await index.ConfigureAwait(false))?.Supplement(projected, response);
                 }
-                if (method == "textDocument/definition" && !session.HasDefines)
+                if (method is "textDocument/definition" or "textDocument/hover" or "textDocument/completion")
                 {
                     EnsureCurrent(revision);
-                    ShaderFieldDefinition.TryResolve(projected, response, program.Text);
+                    ShaderFieldDefinition.TryResolve(projected, response, program.Text, session.Defines);
                 }
                 return response;
             }
