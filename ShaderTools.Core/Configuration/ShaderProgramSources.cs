@@ -331,6 +331,7 @@ public sealed class ShaderProgramText
         LastLine = lastLine;
         this.origins = origins;
         HasLineDirectives = ShaderDirectives.Read(text).Any(directive => directive.Name == "line");
+        MayHaveIncludes = ShaderDirectives.MayHaveIncludes(text);
     }
 
     public string Text { get; }
@@ -338,6 +339,9 @@ public sealed class ShaderProgramText
 
     /// <summary>Compiler diagnostics may use logical lines even though TryMap uses physical lines.</summary>
     public bool HasLineDirectives { get; }
+
+    /// <summary>Even an unresolved or conditional include can change outside the assembled text.</summary>
+    public bool MayHaveIncludes { get; }
 
     /// <summary>A second diagnostic pass can recover physical positions when the server omits #line source IDs.</summary>
     public string? PhysicalLineProbe(bool allowIncludes = false) =>

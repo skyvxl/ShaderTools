@@ -1575,7 +1575,8 @@ async function main() {
       const { diagnostics } = await connection.request("shaderTools/checkProgram", { variant: choice, sources: [file] });
       return diagnostics.filter(d => d.severity === 1);
     };
-    const clean = "#version 460 core\n#if MODE != 1\n#error wrong mode\n#endif\nvoid main(){}\n";
+    const clean = "#version 460 core\n#if MODE != 1\n#error wrong mode\n#endif\n" +
+      '// included in the distribution\n/* example \\\n#include "comment.glsl"\n*/\nvoid main(){}\n';
     writeFileSync(file, clean);
     assert.deepEqual(await check(), []);
     const started = connection.serverPids.size;

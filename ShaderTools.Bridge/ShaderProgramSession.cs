@@ -38,13 +38,11 @@ internal sealed class ShaderProgramSession : IDisposable
 
     // An included file can change without an edit to the assembled text. Never
     // retain compiler state across manual checks or reuse results in that case.
-    private static bool MayHaveIncludes(string text) =>
-        text.Contains("include") || text.Contains("\\\n") || text.Contains("\\\r");
-
-    private static bool Cacheable(string text) => text.Length <= MaximumCachedCharacters && !MayHaveIncludes(text);
+    private static bool Cacheable(ShaderProgramText program) =>
+        program.Text.Length <= MaximumCachedCharacters && !program.MayHaveIncludes;
 
     internal static bool CanReuse(ShaderProgramText program, JObject report) =>
-        Cacheable(program.Text) && report["relatedDocuments"] is not { HasValues: true };
+        Cacheable(program) && report["relatedDocuments"] is not { HasValues: true };
 
     public ShaderProgramSession(string root, JObject settings, string entry, JObject variant, JArray sources, bool validate)
     {
@@ -110,13 +108,13 @@ internal sealed class ShaderProgramSession : IDisposable
         if (lastStage != null && lastStage == program.Text) { return program; }
         lastStage = null;
         await SetTextAsync(Uri, program.Text, token).ConfigureAwait(false);
-        bool hasIncludes = MayHaveIncludes(program.Text);
+        bool hasIncludes = program.MayHaveIncludes;
         dependencies = hasIncludes ? null : NoIncludes;
         if (overlays.Count != 0 || (hasIncludes && buffers.Count != 0))
         {
             await UpdateIncludesAsync(buffers, hasIncludes, token).ConfigureAwait(false);
         }
-        if (!hasIncludes && program.Text.Length <= MaximumCachedCharacters) { lastStage = program.Text; }
+        if (Cacheable(program)) { lastStage = program.Text; }
         return program;
     }
 
@@ -205,7 +203,7 @@ internal sealed class ShaderProgramSession : IDisposable
         JObject? second = null;
         // The server waits for a quiet interval before handling a batch. When the
         // previous compile needed a second pass, submit both queries in one batch.
-        if (probeOnNextEdit && Cacheable(program.Text) && program.PhysicalLineProbe() is string earlyProbe)
+        if (probeOnNextEdit && Cacheable(program) && program.PhysicalLineProbe() is string earlyProbe)
         {
             (report, second) = await ProbeAsync(earlyProbe, null, token, ensureCurrent).ConfigureAwait(false);
         }

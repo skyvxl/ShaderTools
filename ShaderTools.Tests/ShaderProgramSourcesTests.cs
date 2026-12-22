@@ -11,6 +11,26 @@ public sealed class ShaderProgramSourcesTests
     private static readonly string Camera = Path.Combine(Root, "camera.glsl");
     private static readonly string Tail = Path.Combine(Root, "local.glsl");
 
+    [Theory]
+    [InlineData("// included in the distribution\nfloat included;\n", false)]
+    [InlineData("/* logo \\\r\n  #include \"sample.glsl\"\r\n*/\nvoid main() {}", false)]
+    [InlineData("#extension GL_GOOGLE_include_directive: require\n#define A \\\n  2", false)]
+    [InlineData("#line 2 \"#include\"\n// #include \"comment.glsl\"", false)]
+    [InlineData("#define included 1\nint includeCount;", false)]
+    [InlineData("# include \"header.glsl\"", true)]
+    [InlineData("/* ignored */ # /* name */ include <lib.glsl>", true)]
+    [InlineData("#if 0\n#include HEADER\n#endif", true)]
+    [InlineData("#inc\\\nlude HEADER", true)]
+    [InlineData("#inc\\\r\nlu\\\r\nde HEADER", true)]
+    [InlineData("/* comment *\\\n/ #include HEADER", true)]
+    [InlineData("// comment \\\n#include HEADER", true)]
+    [InlineData("#include", true)]
+    public void IncludeGuardChecksDirectivesEvenAfterLineSplicing(string text, bool expected)
+    {
+        var recipe = ShaderProgramSources.Parse(new JArray("forward.frag"), Root, Entry);
+        Assert.Equal(expected, recipe.Compose(_ => "#version 460\n" + text).MayHaveIncludes);
+    }
+
     [Fact]
     public void ProjectsOnlyUniqueSourceLinesAcrossOverlappingSlices()
     {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ShaderTools.Core.Preprocessing;
 
@@ -51,6 +52,53 @@ public static class ShaderDirectives
             break;
         }
         return (line, character);
+    }
+
+    internal static bool MayHaveIncludes(string source)
+    {
+        // A splice can split the directive name or a comment delimiter. Check both
+        // forms because older GLSL profiles may not splice lines.
+        if (source.IndexOf('#') < 0) { return false; }
+        if (HasInclude(source)) { return true; }
+        if (!source.Contains("\\\n") && !source.Contains("\\\r")) { return false; }
+        return HasInclude(Regex.Replace(source, @"\\(?:\r\n|[\r\n])", ""));
+    }
+
+    // Scan the assembled source once without allocating a line or directive per
+    // match. Accept any #include, including macro arguments and inactive branches.
+    private static bool HasInclude(string text)
+    {
+        if (!text.Contains("include")) { return false; }
+        bool afterHash = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            char next = i + 1 < text.Length ? text[i + 1] : '\0';
+            if (c == '/' && next == '/')
+            {
+                while (i + 1 < text.Length && text[i + 1] is not ('\n' or '\r')) { i++; }
+                afterHash = false;
+                continue;
+            }
+            if (c == '/' && next == '*')
+            {
+                int end = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (end < 0) { return true; } // Incomplete comment while typing.
+                i = end + 1;
+                continue;
+            }
+            if (c is '\r' or '\n') { afterHash = false; continue; }
+            if (char.IsWhiteSpace(c)) { continue; }
+            if (afterHash && string.CompareOrdinal(text, i, "include", 0, 7) == 0 &&
+                (i + 7 == text.Length || !(char.IsLetterOrDigit(text[i + 7]) || text[i + 7] == '_'))) { return true; }
+            afterHash = c == '#';
+            if (c != '"') { continue; }
+            while (++i < text.Length && text[i] is not ('"' or '\n' or '\r'))
+            {
+                if (text[i] == '\\' && i + 1 < text.Length && text[i + 1] is '"' or '\\') { i++; }
+            }
+        }
+        return false;
     }
 
     public static IEnumerable<ShaderDirective> Read(string source)
