@@ -26,11 +26,21 @@ internal static class FormattingEdits
         }
 
         int? start = null, length = null;
+        JToken? selection = null;
         if ((string?)request["method"] == "textDocument/rangeFormatting")
         {
-            JToken? selection = request.SelectToken("params.range");
-            start = Offset(selection?["start"]);
-            length = Offset(selection?["end"]) - start;
+            selection = request.SelectToken("params.range");
+            if (!TryRange(text, selection, out int first, out int last))
+            {
+                throw new ArgumentException("Invalid shader formatting range.");
+            }
+            // VS includes the leading line break on paste. Including it in clang's
+            // byte range can select the previous statement and the surrounding block.
+            while (first < last && text[first] is '\r' or '\n') { first++; }
+            while (last > first && text[last - 1] is '\r' or '\n') { last--; }
+            if (first == last) { return new LocalShaderResult(new JArray()); }
+            start = first;
+            length = last - first;
         }
         string result = await Task.Run(() => ClangFormatter.FormatAsync(executable, file.LocalPath, text,
             token, start, length, onStarted), token).ConfigureAwait(false);
@@ -43,18 +53,38 @@ internal static class FormattingEdits
         if (result != text)
         {
             edits.Add(CreateEdit(text, result));
+            LimitToRange(edits, text, selection);
         }
         return new LocalShaderResult(edits);
+    }
 
-        int Offset(JToken? point)
+    // VS handles explicit Format Selection through ShaderFormatting. For LSP
+    // range edits (including Paste), never rewrite code outside the request.
+    // Reject the whole batch rather than applying a fragment of a replacement.
+    internal static void LimitToRange(JArray edits, string text, JToken? selection)
+    {
+        if (selection == null || edits.Count == 0) { return; }
+        if (!TryRange(text, selection, out int first, out int last) || first == last)
         {
-            if ((int?)point?["line"] is int line && line >= 0 && (int?)point?["character"] is int column &&
-                column >= 0 && PositionEncodingConverter.TryGetLine(text, line, out int offset, out int count) && column <= count)
-            {
-                return offset + column;
-            }
-            throw new ArgumentException("Invalid shader formatting range.");
+            edits.Clear();
+            return;
         }
+        foreach (JToken edit in edits)
+        {
+            if (!TryRange(text, (edit as JObject)?["range"], out int start, out int end) || start < first || end > last)
+            {
+                edits.Clear();
+                return;
+            }
+        }
+    }
+
+    private static bool TryRange(string text, JToken? range, out int start, out int end)
+    {
+        start = end = 0;
+        return range is JObject obj && obj["start"] is JObject from && obj["end"] is JObject to &&
+            PositionEncodingConverter.TryAbsoluteUtf16Offset(text, from, out start) &&
+            PositionEncodingConverter.TryAbsoluteUtf16Offset(text, to, out end) && start <= end;
     }
 
     // The server can return all of clang-format's stdout even for a range request.

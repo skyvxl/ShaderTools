@@ -172,6 +172,25 @@ public sealed class PositionEncodingTests : IDisposable
         Assert.Equal(3, response.SelectToken(resultPath)!.Value<int>());
     }
 
+    [Theory]
+    [InlineData("😀 x = 1; y=2;", 1)]
+    [InlineData("😀 x = 1; y = 2;", 0)]
+    public void RangeFormattingKeepsNeighboringStatementsIntact(string formatted, int count)
+    {
+        var converter = new PositionEncodingConverter();
+        var uri = FileUri(Path.Combine(_root, "paste.frag"));
+        converter.ProcessClientMessage(DidOpen(uri, "😀 x=1; y=2;"));
+        var request = Request(21, "textDocument/rangeFormatting", uri);
+        request["params"]!["range"] = Range(3, 7);
+        converter.ProcessClientMessage(request);
+        var response = JObject.Parse("""{"id":21,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}]}""");
+        response["result"]![0]!["newText"] = formatted;
+
+        converter.ProcessServerMessage(response);
+
+        Assert.Equal(count, response["result"]!.Count());
+    }
+
     [Fact]
     public void FormattingProducesUtf16EditsOnTheUnsavedRequestSnapshot()
     {

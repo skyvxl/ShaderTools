@@ -88,7 +88,13 @@ namespace ShaderTools.Core.Protocol
                 string? text = GetText(uri, null);
                 if (message["id"] != null && NeedsResponseConversion(method))
                 {
-                    AddPending(message["id"]!, new RequestContext(method, NormalizeUri(uri), text));
+                    var context = new RequestContext(method, NormalizeUri(uri), text);
+                    if (method == "textDocument/rangeFormatting")
+                    {
+                        // Keep the original UTF-16 range before converting the outgoing request.
+                        context.FormattingRange = parameters?["range"]?.DeepClone();
+                    }
+                    AddPending(message["id"]!, context);
                 }
 
                 ConvertClientParameters(method, parameters, text);
@@ -333,6 +339,7 @@ namespace ShaderTools.Core.Protocol
                     {
                         ConvertTextEdits(edits, text);
                         FormattingEdits.TrimWholeDocumentEdit(edits, text);
+                        FormattingEdits.LimitToRange(edits, text, context.FormattingRange);
                     }
                     break;
                 case "textDocument/onTypeFormatting":
@@ -998,7 +1005,7 @@ namespace ShaderTools.Core.Protocol
             return true;
         }
 
-        private static bool TryAbsoluteUtf16Offset(string text, JObject position, out int offset)
+        internal static bool TryAbsoluteUtf16Offset(string text, JObject position, out int offset)
         {
             offset = 0;
             if (!TryReadNonNegativeInt(position["line"], out int line) ||
@@ -1255,6 +1262,7 @@ namespace ShaderTools.Core.Protocol
             public string? Uri { get; }
 
             public string? Text { get; }
+            public JToken? FormattingRange { get; set; }
         }
 
         private sealed class DiskDocument

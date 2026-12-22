@@ -2039,6 +2039,25 @@ async function main() {
     const safe = applyEdit(source, safeEdits[0]);
     assert.ok(safe.startsWith(headers + protectedBlock), "formatter changed include order or disabled lines");
     assert.match(safe, /float y = 2\.;/);
+    // VS includes the newline preceding a pasted statement. Passing that newline
+    // to clang-format can extend the edit to the end of the enclosing block.
+    const before = "void main() {\r\n    float x=1.;";
+    const statement = "    vec3 checkColor=vec3( 0.1, 0.2, 0.3 ); // цвет 🎨";
+    const tail = "\r\n    float y=x+1.;\r\n    if (y>0.) x=y;\r\n}\r\n";
+    for (const [index, eol] of ["\n", "\r\n"].entries()) {
+      const input = before + eol + statement + tail;
+      await replaceBuffer(5 + index, input);
+      const pasteEdits = await connection.request("textDocument/rangeFormatting", {
+        textDocument: { uri: uriFor(formattingPath) },
+        range: { start: { line: 1, character: before.split("\n")[1].length }, end: { line: 2, character: statement.length } },
+        options: { tabSize: 4, insertSpaces: true },
+      });
+      assert.equal(pasteEdits.length, 1);
+      const result = applyEdit(input, pasteEdits[0]);
+      assert.ok(result.startsWith(before), result);
+      assert.ok(result.endsWith(tail), result);
+      assert.match(result, /vec3 checkColor = vec3\(0\.1, 0\.2, 0\.3\); .*цвет 🎨/);
+    }
     closeDocument(formattingPath);
   });
 
