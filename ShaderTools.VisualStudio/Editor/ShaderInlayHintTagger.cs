@@ -172,12 +172,7 @@ namespace ShaderTools.VisualStudio.Editor
 
         public void OnShaderOptionsChanged()
         {
-            lock (gate)
-            {
-                catalogLoaded = false;
-            }
-
-            ScheduleRefresh(0);
+            ScheduleRefresh(0, reloadCatalog: true);
         }
 
         public void OnDocumentUriChanged(string oldUri, string newUri)
@@ -337,6 +332,7 @@ namespace ShaderTools.VisualStudio.Editor
 
                 string requestUri;
                 bool loadCatalog;
+                InlayHintCatalog catalog;
                 lock (gate)
                 {
                     if (disposed || requestGeneration != generation)
@@ -346,6 +342,7 @@ namespace ShaderTools.VisualStudio.Editor
 
                     requestUri = documentUri;
                     loadCatalog = !catalogLoaded;
+                    catalog = cache.Catalog;
                 }
 
                 if (string.IsNullOrEmpty(requestUri))
@@ -373,50 +370,44 @@ namespace ShaderTools.VisualStudio.Editor
                         },
                     },
                 };
-                JToken response = await client.RequestAsync(
-                    "textDocument/inlayHint",
-                    parameters,
-                    cancellation.Token).ConfigureAwait(false);
+                var selection = client.Selection;
+                CancellationToken token = cancellation.Token;
 
-                cancellation.Token.ThrowIfCancellationRequested();
-                IReadOnlyList<ParameterHint> parsedHints = ParseHints(response, snapshot);
-                IReadOnlyList<string> declarations = null;
-                if (loadCatalog)
+                async Task<IReadOnlyList<ParameterHint>> RequestHintsAsync()
                 {
-                    try
+                    JToken response = await client.RequestAsync("textDocument/inlayHint", parameters, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    return ParseHints(response, snapshot);
+                }
+
+                Task<JToken> RequestCompletionAsync() => client.RequestAsync("textDocument/completion", new JObject
+                {
+                    ["textDocument"] = new JObject { ["uri"] = requestUri },
+                    ["position"] = new JObject { ["line"] = lastLine.LineNumber, ["character"] = lastLine.Length },
+                    ["context"] = new JObject { ["triggerKind"] = 1 },
+                }, token);
+
+                void Publish(IReadOnlyList<ParameterHint> hints, InlayHintCatalog loaded)
+                {
+                    IReadOnlyList<int> changedLines;
+                    lock (gate)
                     {
-                        JToken completion = await client.RequestAsync("textDocument/completion", new JObject
+                        if (disposed || requestGeneration != generation || !Options.ShaderOptions.Current.EnableInlayHints ||
+                            !ReferenceEquals(snapshot, buffer.CurrentSnapshot) || cache.Version != snapshot.Version.VersionNumber ||
+                            client != LanguageClient.ShaderLanguageClient.Instance || !client.IsReady ||
+                            client.Selection != selection || documentUri != requestUri)
                         {
-                            ["textDocument"] = new JObject { ["uri"] = requestUri },
-                            ["position"] = new JObject { ["line"] = lastLine.LineNumber, ["character"] = lastLine.Length },
-                            ["context"] = new JObject { ["triggerKind"] = 1 },
-                        }, cancellation.Token).ConfigureAwait(false);
-                        declarations = InlayHintCache.ReadCompletionSignatures(completion);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception) { /* Existing hints remain usable without the optional catalog. */ }
-                }
-                cancellation.Token.ThrowIfCancellationRequested();
-                IReadOnlyList<int> changedLines;
-                lock (gate)
-                {
-                    if (disposed ||
-                        !Options.ShaderOptions.Current.EnableInlayHints ||
-                        requestGeneration != generation ||
-                        !ReferenceEquals(snapshot, buffer.CurrentSnapshot))
-                    {
-                        return;
-                    }
+                            return;
+                        }
 
-                    if (declarations != null)
-                    {
-                        cache.SetExternalSignatures(declarations);
-                        catalogLoaded = true;
+                        changedLines = cache.ReplaceCurrent(hints, loaded);
+                        if (loaded != null) { catalogLoaded = true; }
                     }
-                    changedLines = cache.Replace(snapshot.Version.VersionNumber, parsedHints, snapshot.GetText());
+                    RaiseTagsChanged(snapshot, changedLines);
                 }
 
-                RaiseTagsChanged(snapshot, changedLines);
+                await catalog.RefreshAsync(RequestHintsAsync, loadCatalog ? RequestCompletionAsync : null,
+                    Publish, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

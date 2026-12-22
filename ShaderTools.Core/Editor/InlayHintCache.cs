@@ -9,7 +9,7 @@ namespace ShaderTools.Core.Editor;
 public sealed class InlayHintCache
 {
     private ShaderCallSyntax syntax = new ShaderCallSyntax("");
-    private readonly Dictionary<string, List<string[]>> externalSignatures = new Dictionary<string, List<string[]>>(StringComparer.Ordinal);
+    public InlayHintCatalog Catalog { get; private set; } = InlayHintCatalog.Empty;
     public int Version { get; private set; } = -1;
     public IReadOnlyList<ParameterHint> Hints { get; private set; } = Array.Empty<ParameterHint>();
 
@@ -47,41 +47,12 @@ public sealed class InlayHintCache
         Hints = Array.Empty<ParameterHint>();
         Version = version;
         syntax = new ShaderCallSyntax(text);
-        externalSignatures.Clear();
+        Catalog = InlayHintCatalog.Empty;
     }
 
     public void SetExternalSignatures(IEnumerable<string> declarations)
     {
-        externalSignatures.Clear();
-        foreach (string declaration in declarations)
-        {
-            ShaderCallSyntax parsed = new ShaderCallSyntax(declaration);
-            foreach (KeyValuePair<string, List<string[]>> entry in parsed.Signatures)
-            {
-                if (!externalSignatures.TryGetValue(entry.Key, out List<string[]>? overloads))
-                {
-                    externalSignatures.Add(entry.Key, overloads = []);
-                }
-
-                overloads.AddRange(entry.Value);
-            }
-            // Constructor signatures in completion documentation have no return type.
-            foreach (ShaderCallSyntax.Call? call in parsed.Calls.Values.Where(call => call.Closed))
-            {
-                string[] names = ShaderCallSyntax.ParameterNames(call);
-                if (names.Length == 0 || names.Any(string.IsNullOrEmpty))
-                {
-                    continue;
-                }
-
-                if (!externalSignatures.TryGetValue(call.Name, out List<string[]>? overloads))
-                {
-                    externalSignatures.Add(call.Name, overloads = []);
-                }
-
-                overloads.Add(names);
-            }
-        }
+        Catalog = new InlayHintCatalog(declarations.ToArray());
     }
 
     public IReadOnlyList<int> ApplyEdits(int beforeVersion, int afterVersion, IReadOnlyList<InlayHintEdit> edits, string text)
@@ -162,7 +133,7 @@ public sealed class InlayHintCache
             bool local = syntax.Signatures.TryGetValue(call.Name, out List<string[]>? signatures);
             if (!local)
             {
-                _=externalSignatures.TryGetValue(call.Name, out signatures);
+                _=Catalog.Signatures.TryGetValue(call.Name, out signatures);
             }
 
             if (signatures == null)
@@ -206,6 +177,15 @@ public sealed class InlayHintCache
     {
         syntax = new ShaderCallSyntax(text);
         Version = version;
+        return ReplaceCurrent(incoming);
+    }
+
+    // The editor already parsed the current snapshot in Clear or ApplyEdits. Both
+    // stages of a refresh reuse that syntax, including when only the catalog changed.
+    public IReadOnlyList<int> ReplaceCurrent(IReadOnlyList<ParameterHint> incoming, InlayHintCatalog? catalog = null)
+    {
+        InlayHintCatalog previous = Catalog;
+        Catalog = catalog ?? previous;
         List<ParameterHint> combined = incoming.ToList();
         HashSet<(int, int)> occupied = [.. incoming.Select(h => (h.Line, h.Character))];
         // The server omits incomplete call expressions. Keep their known argument labels.
@@ -220,6 +200,13 @@ public sealed class InlayHintCache
             if (syntax.ArgumentsByStart.TryGetValue(offset, out (ShaderCallSyntax.Call Call, ShaderCallSyntax.Argument Argument) current) &&
                 (!current.Call.Closed || current.Call.Arguments.Any(a => a.Tokens.Count == 0)))
             {
+                // A reloaded header can rename or remove parameters while the caller
+                // is incomplete. Keep server hints, but recompute old catalog labels.
+                if (Catalog.ParametersChanged(current.Call.Name, previous) &&
+                    !syntax.Signatures.ContainsKey(current.Call.Name))
+                {
+                    continue;
+                }
                 combined.Add(hint);
             }
         }
