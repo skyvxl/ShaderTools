@@ -209,6 +209,8 @@ internal sealed class ProjectRouter : ILspTransport, IDisposable
             {
                 "textDocument/signatureHelp" when glsl =>
                     NestedSignatureHelp.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token)),
+                "textDocument/inlayHint" or "textDocument/hover" when glsl =>
+                    ShaderMacroParameters.RequestAsync(message, documents, query => owner.RequestAsync(query, lifetime.Token)),
                 "textDocument/definition" when glsl =>
                     ShaderMacroDefinition.RequestAsync(message, documents, owner.RequestAsync, lifetime.Token),
                 _ => owner.RequestAsync(message, lifetime.Token)

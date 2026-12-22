@@ -157,8 +157,10 @@ public class NestedSignatureHelpTests
         Assert.Equal(1, (int?)result.SelectToken("result.activeParameter"));
     }
 
-    [Fact]
-    public async Task SignatureUsesTheSameWrappedNamesAsInlayHints()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SignatureUsesTheSameWrappedNamesAsInlayHints(bool assembled)
     {
         const string source = "#define TEX(x) sampler2D x\n" +
             "vec4 blend(TEX(color), TEX(weight)\n#if REPROJECT\n, TEX(velocity)\n#endif\n) {}\nblend(a, b);";
@@ -168,15 +170,100 @@ public class NestedSignatureHelpTests
             "label:'vec4 blend(TEX (color), TEX(weight) REPROJECT)'," +
             "parameters:[{label:'(color)'},{label:'REPROJECT'}]}]}}";
         var result = await NestedSignatureHelp.RequestAsync(request, Open(source),
-            _ => Task.FromResult(JObject.Parse(stock)), source);
+            _ => Task.FromResult(JObject.Parse(stock)), assembled ? source : null);
         Assert.Equal("vec4 blend(TEX(color), TEX(weight))", (string?)result.SelectToken("result.signatures[0].label"));
         Assert.Equal("color", (string?)result.SelectToken("result.signatures[0].parameters[0].label"));
         Assert.Equal("weight", (string?)result.SelectToken("result.signatures[0].parameters[1].label"));
         Assert.Equal(1, (int?)result.SelectToken("result.activeParameter"));
         var unrelated = source.Replace("sampler2D x", "sampler2D other");
         var unchanged = await NestedSignatureHelp.RequestAsync(request, Open(unrelated),
-            _ => Task.FromResult(JObject.Parse(stock)), unrelated);
+            _ => Task.FromResult(JObject.Parse(stock)), assembled ? unrelated : null);
         Assert.True(JToken.DeepEquals(JObject.Parse(stock), unchanged));
+    }
+
+    [Theory]
+    [InlineData("blend(|uv, offsets, a, b)", 0)]
+    [InlineData("blend(uv, |offsets, a, b)", 1)]
+    [InlineData("blend(uv, offsets, |", 2)]
+    [InlineData("blend(uv, offsets, a,\r\n     |b)", 3)]
+    public async Task WrappedParameterHelpWorksOnBothCallLinesAndWhileTyping(string call, int expected)
+    {
+        const string header = "#define TEX(x) sampler2D x\n" +
+            "vec4 blend(vec2 uv, vec4 offset[3], TEX(edges), TEX(area)) {}\n";
+        const string hover = "vec4 blend(vec2 uv, vec4 offset[3], TEX (edges), TEX (area))";
+        string source = header + "vec4 v = " + call;
+        foreach (bool assembled in new[] { false, true })
+        {
+            var request = AtCaret(source, out var docs);
+            var result = await NestedSignatureHelp.RequestAsync(request, docs, query =>
+            {
+                if ((string?)query["method"] != "textDocument/hover") { return Task.FromResult(JObject.Parse("{id:1,result:null}")); }
+                Assert.Equal(2, (int?)query.SelectToken("params.position.line"));
+                Assert.Equal(9, (int?)query.SelectToken("params.position.character"));
+                return Task.FromResult(JObject.Parse("{result:{contents:{value:'```glsl\\n" + hover + "\\n```'}}}"));
+            }, assembled ? source.Replace("|", "") : null);
+            Assert.Equal(expected, (int?)result.SelectToken("result.activeParameter"));
+            Assert.Equal("vec4 blend(vec2 uv, vec4 offset[3], TEX(edges), TEX(area))", (string?)result.SelectToken("result.signatures[0].label"));
+            Assert.Equal("edges", (string?)result.SelectToken("result.signatures[0].parameters[2].label"));
+            Assert.Equal("area", (string?)result.SelectToken("result.signatures[0].parameters[3].label"));
+        }
+    }
+
+    [Theory]
+    [InlineData("void blend(TEX(color)) {}\nvoid blend(float x) {}", "blend")]
+    [InlineData("void blend(TEX(color)) {}", "other")]
+    [InlineData("#undef TEX\nvoid blend(TEX(color)) {}", "blend")]
+    public async Task OrdinaryAndAmbiguousCallsDoNotRequestExtraHover(string declarations, string function)
+    {
+        var request = AtCaret("#define TEX(x) sampler2D x\n" + declarations + "\n" + function + "(|", out var docs);
+        await NestedSignatureHelp.RequestAsync(request, docs, query =>
+        {
+            Assert.Equal("textDocument/signatureHelp", (string?)query["method"]);
+            return Task.FromResult(JObject.Parse("{id:1,result:null}"));
+        });
+    }
+
+    [Fact]
+    public async Task StandaloneHoverCorrectsTheSignatureAndPreservesTheLocation()
+    {
+        var docs = Open("#define TEX(x) sampler2D x\nvec4 blend(TEX(weight)\n#if EXTRA\n, float x\n#endif\n) {}\nblend(a);");
+        var request = Request(0);
+        request["method"] = "textDocument/hover";
+        const string markdown = "```glsl\nvec4 blend(TEX(weight) EXTRA)\n```\nDefined in this file, line 2";
+        var result = await ShaderMacroParameters.RequestAsync(request, docs, _ => Task.FromResult(new JObject
+        {
+            ["result"] = new JObject { ["contents"] = new JObject { ["kind"] = "markdown", ["value"] = markdown } }
+        }));
+        Assert.Equal(markdown.Replace(" EXTRA", ""), (string?)result.SelectToken("result.contents.value"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StandaloneHintsUseUtf8PositionsAndLeaveStaleResultsAlone(bool stale)
+    {
+        const string call = "/*🎨*/ blend(a, b);";
+        var docs = Open("#define TEX(x) sampler2D x\nvoid blend(TEX(color), vec4 offset[3]) {}\n" + call);
+        var request = Request(0);
+        request["method"] = "textDocument/inlayHint";
+        JObject Hint(string label, string argument, int kind = 2) => new()
+        {
+            ["label"] = label, ["kind"] = kind,
+            ["position"] = new JObject
+            {
+                ["line"] = 2,
+                ["character"] = System.Text.Encoding.UTF8.GetByteCount(call[..call.IndexOf(argument, StringComparison.Ordinal)])
+            }
+        };
+        var result = await ShaderMacroParameters.RequestAsync(request, docs, _ =>
+        {
+            if (stale) { docs.ProcessClientMessage(new JObject { ["method"] = "workspace/didChangeConfiguration" }); }
+            return Task.FromResult(new JObject { ["result"] = new JArray(
+                Hint("(color):", "a,"), Hint("offset[3]:", "b)"), Hint("offset[3]:", "b)", 1),
+                Hint("offset[3x:", "b)"), Hint("(other):", "a,")) });
+        });
+        Assert.Equal(new[] { stale ? "(color):" : "color:", stale ? "offset[3]:" : "offset:", "offset[3]:", "offset[3x:", "(other):" },
+            result["result"]!.Select(h => (string?)h["label"]));
     }
 
     [Fact]

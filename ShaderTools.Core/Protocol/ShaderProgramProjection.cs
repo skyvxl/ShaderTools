@@ -223,20 +223,7 @@ public sealed class ShaderProgramProjection(ShaderProgramText program, string pr
         var token = contents is JObject markup ? markup["value"] : contents;
         if (token?.Type != JTokenType.String) { return; }
         string original = (string)token!;
-        string text = original;
-        if (program.Text.Length <= NestedSignatureHelp.MaxSourceLength && text.StartsWith("```glsl\n", StringComparison.Ordinal))
-        {
-            int end = text.IndexOf("\n```", 8, StringComparison.Ordinal);
-            if (end > 8 && end <= 4096)
-            {
-                string label = text.Substring(8, end - 8);
-                if (label.IndexOf('(') != label.LastIndexOf('(') &&
-                    NestedSignatureHelp.ReadDeclaration(label, program.Text)?["label"]?.Value<string>() is string corrected)
-                {
-                    text = text.Substring(0, 8) + corrected + text.Substring(end);
-                }
-            }
-        }
+        string text = NestedSignatureHelp.RestoreDocumentation(program.Text, original);
         const string prefix = "Defined in this file, line ";
         if (text.IndexOf(prefix, StringComparison.Ordinal) >= 0)
         {

@@ -173,7 +173,7 @@ internal sealed class ShaderCallSyntax
         return new ParameterHint(line, argument.Start - lineStarts[line], label, paddingLeft, paddingRight, identity ?? new object());
     }
 
-    internal static (string Name, int Offset, int Parameter, bool LengthMethod)? SignatureCall(string text, int caret, int line, int lineStart)
+    internal static (string Name, int Offset, int Parameter, bool LengthMethod, bool Simple)? SignatureCall(string text, int caret, int line, int lineStart)
     {
         string prefix = text.Substring(0, caret);
         List<Token> tokens = Lex(prefix, out bool inTrivia);
@@ -183,7 +183,7 @@ internal sealed class ShaderCallSyntax
             Lex(text, out _, caret, 1).FirstOrDefault()?.Text is null or ")" &&
             HasLengthMethod(tokens, n - 4, prefix, line))
         {
-            return ("length", tokens[n - 2].Start, 0, true);
+            return ("length", tokens[n - 2].Start, 0, true, false);
         }
 
         var stack = new Stack<(string Delimiter, Token? Name, int Commas)>();
@@ -212,13 +212,14 @@ internal sealed class ShaderCallSyntax
         if (stack.Count == 0 || stack.Peek().Name == null) { return null; }
         var current = stack.Peek();
         // The server can lose the call on a continuation line or after a multibyte comment.
-        if (current.Name!.Start >= lineStart && stack.Count(f => f.Name != null) == 1)
+        bool simple = current.Name!.Start >= lineStart && stack.Count(f => f.Name != null) == 1;
+        if (simple)
         {
             int p = current.Name.Start - 1;
             while (p >= lineStart && text[p] <= 127) { p--; }
-            if (p < lineStart) { return null; }
+            simple = p < lineStart;
         }
-        return (current.Name.Text, current.Name.Start, current.Commas, false);
+        return (current.Name.Text, current.Name.Start, current.Commas, false, simple);
     }
 
     // Only infer the GLSL method for a directly declared array, vector or matrix.

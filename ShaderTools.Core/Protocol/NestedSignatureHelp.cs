@@ -18,23 +18,28 @@ public static class NestedSignatureHelp
         Func<JObject, Task<JObject>> send, string? program = null)
     {
         long generation = documents.DocumentGeneration;
+        if (request.SelectToken("params.textDocument.uri")?.Value<string>() is not string uri ||
+            (program ?? documents.GetOpenText(uri)) is not string text || text.Length > MaxSourceLength)
+        {
+            return await send(request).ConfigureAwait(false);
+        }
         Task<JObject> primary = RequestSignatureAsync();
         async Task<JObject> RequestSignatureAsync()
         {
             var response = await send(request).ConfigureAwait(false);
-            if (program != null && documents.DocumentGeneration == generation && response["error"] == null)
+            if (documents.DocumentGeneration == generation && response["error"] == null)
             {
-                ShaderMacroParameters.RestoreSignature(program, response);
+                ShaderMacroParameters.RestoreSignature(text, response);
             }
             return response;
         }
-        if (request.SelectToken("params.textDocument.uri")?.Value<string>() is not string uri ||
-            (program ?? documents.GetOpenText(uri)) is not string text || text.Length > MaxSourceLength ||
-            (int?)request.SelectToken("params.position.line") is not int line || line < 0 ||
+        if ((int?)request.SelectToken("params.position.line") is not int line || line < 0 ||
             (int?)request.SelectToken("params.position.character") is not int column || column < 0 ||
             !PositionEncodingConverter.TryScalarToUtf16(text, line, column, out int utf16) ||
             !PositionEncodingConverter.TryGetLine(text, line, out int start, out _) ||
-            ShaderCallSyntax.SignatureCall(text, start + utf16, line, start) is not { } call)
+            ShaderCallSyntax.SignatureCall(text, start + utf16, line, start) is not { } call ||
+            // A wrapped parameter can break signature help even on the first line of the call.
+            (call.Simple && !ShaderMacroParameters.HasWrappedParameters(text, call.Name)))
         {
             return await primary.ConfigureAwait(false);
         }
@@ -87,7 +92,7 @@ public static class NestedSignatureHelp
         if (end < 0 || end > 4096) { return original; }
 
         string label = content.Substring(8, end - 8).Trim().TrimEnd(';');
-        var signature = ReadDeclaration(label, program, call.Name);
+        var signature = ReadDeclaration(label, text, call.Name);
         if (signature?["parameters"] is not JArray args || call.Parameter >= args.Count) { return original; }
         original["result"] = new JObject
         {
@@ -96,8 +101,19 @@ public static class NestedSignatureHelp
         return original;
     }
 
+    internal static string RestoreDocumentation(string source, string markdown)
+    {
+        if (source.Length > MaxSourceLength || !markdown.StartsWith("```glsl\n", StringComparison.Ordinal)) { return markdown; }
+        int end = markdown.IndexOf("\n```", 8, StringComparison.Ordinal);
+        if (end <= 8 || end > 4096) { return markdown; }
+        string label = markdown.Substring(8, end - 8);
+        if (label.IndexOf('(') == label.LastIndexOf('(') ||
+            ReadDeclaration(label, source)?["label"]?.Value<string>() is not string corrected) { return markdown; }
+        return markdown.Substring(0, 8) + corrected + markdown.Substring(end);
+    }
+
     // Only a single declaration is unambiguous. Ignore prose and overload lists.
-    internal static JObject? ReadDeclaration(string label, string? program, string? expectedName = null)
+    private static JObject? ReadDeclaration(string label, string text, string? expectedName = null)
     {
         var declaration = Regex.Match(label, @"^(?:\w+[ \t]+)+(?<name>\w+)\s*\((?<args>[^\r\n]*)\)$");
         string function = declaration.Groups["name"].Value;
@@ -111,7 +127,7 @@ public static class NestedSignatureHelp
             string value = parameters[i].Trim();
             if (value.Contains("(") || value.Contains(")"))
             {
-                if (program == null || !ShaderMacroParameters.TryRestoreField(program, function, i,
+                if (!ShaderMacroParameters.TryRestoreField(text, function, i,
                     value, out parameters[i], out string parameterName)) { return null; }
                 value = parameterName;
                 changed = true;

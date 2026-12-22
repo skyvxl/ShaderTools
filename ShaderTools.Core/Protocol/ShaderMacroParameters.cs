@@ -7,16 +7,23 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 
 namespace ShaderTools.Core.Protocol;
 
 // shader-sense may name TEX(color) "(color)" or take the following #if flag as its name.
-// Keep only unambiguous replacements for the lifetime of the immutable program text.
-internal sealed class ShaderMacroParameters
+// Keep only unambiguous replacements for the lifetime of the immutable source text.
+public sealed class ShaderMacroParameters
 {
-    private static readonly ConditionalWeakTable<string, ShaderMacroParameters> Cache = new();
+    private static readonly ConditionalWeakTable<string, Lazy<ShaderMacroParameters>> Cache = new();
     private readonly Dictionary<(string Function, int Index), Parameter> parameters = [];
     private readonly Dictionary<(int Line, int Byte), Parameter> hints = [];
+
+    private static ShaderMacroParameters ForText(string text) =>
+        Cache.GetValue(text, source => new Lazy<ShaderMacroParameters>(() => new ShaderMacroParameters(source))).Value;
+
+    internal static bool HasWrappedParameters(string text, string function) =>
+        ForText(text).parameters.Keys.Any(p => p.Function == function);
 
     private sealed class Parameter(string macro, string name, string? flag)
     {
@@ -69,13 +76,50 @@ internal sealed class ShaderMacroParameters
         }
     }
 
+    public static async Task<JObject> RequestAsync(JObject request, PositionEncodingConverter documents, Func<JObject, Task<JObject>> send)
+    {
+        long generation = documents.DocumentGeneration;
+        var response = await send(request).ConfigureAwait(false);
+        if (response["error"] != null || response["result"] is not (JObject or JArray { Count: > 0 }) ||
+            request.SelectToken("params.textDocument.uri")?.Value<string>() is not string uri ||
+            documents.GetOpenText(uri) is not string text || text.Length > NestedSignatureHelp.MaxSourceLength ||
+            documents.DocumentGeneration != generation) { return response; }
+
+        if (response["result"] is JObject hover)
+        {
+            if (hover["contents"] is JObject markup && markup["value"] is JValue { Value: string original })
+            {
+                string corrected = NestedSignatureHelp.RestoreDocumentation(text, original);
+                if (corrected != original) { markup["value"] = corrected; }
+            }
+            return response;
+        }
+
+        var hints = (JArray)response["result"]!;
+        foreach (var hint in hints.OfType<JObject>())
+        {
+            if (hint["position"] is JObject position && (int?)position["line"] is int line &&
+                (int?)position["character"] is int column)
+            {
+                RestoreHint(text, hint, line, column);
+            }
+        }
+        return response;
+    }
+
     internal static void RestoreHint(string text, JObject hint, int line, int column)
     {
         if (text.Length > NestedSignatureHelp.MaxSourceLength ||
             hint["label"] is not JValue { Value: string label } || !label.EndsWith(":", StringComparison.Ordinal) ||
-            (label[0] != '(' && !char.IsUpper(label[0]) && label[0] != '_') ||
             hint["kind"] is not JValue { Value: 2 or 2L }) { return; }
-        var index = Cache.GetValue(text, source => new ShaderMacroParameters(source));
+        // Array dimensions belong in the signature, not before each argument.
+        if (label.IndexOf('[') >= 0 && Regex.IsMatch(label, @"^[A-Za-z_]\w*(?:\[\w*\])+:$"))
+        {
+            hint["label"] = label.Substring(0, label.IndexOf('[')) + ":";
+            return;
+        }
+        if (label[0] != '(' && !char.IsUpper(label[0]) && label[0] != '_') { return; }
+        var index = ForText(text);
         if (index.hints.TryGetValue((line, column), out var parameter) && parameter.Matches(label.TrimEnd(':')))
         {
             hint["label"] = parameter.Name + ":";
@@ -85,7 +129,7 @@ internal sealed class ShaderMacroParameters
     internal static bool TryRestoreField(string text, string function, int ordinal, string field, out string display, out string name)
     {
         display = name = "";
-        var index = Cache.GetValue(text, source => new ShaderMacroParameters(source));
+        var index = ForText(text);
         if (!index.parameters.TryGetValue((function, ordinal), out var param) || !param.MatchesField(field)) { return false; }
         display = param.Display;
         name = param.Name;
@@ -103,7 +147,7 @@ internal sealed class ShaderMacroParameters
         if (!match.Success) { return; }
         string[] fields = match.Groups[2].Value.Split(',');
         if (fields.Length != args.Count || args.Any(a => a is not JObject || a["label"]?.Type != JTokenType.String)) { return; }
-        var index = Cache.GetValue(text, source => new ShaderMacroParameters(source));
+        var index = ForText(text);
         bool changed = false;
         for (int i = 0; i < fields.Length; i++)
         {
