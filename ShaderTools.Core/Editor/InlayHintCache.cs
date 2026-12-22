@@ -13,6 +13,18 @@ public sealed class InlayHintCache
     public int Version { get; private set; } = -1;
     public IReadOnlyList<ParameterHint> Hints { get; private set; } = Array.Empty<ParameterHint>();
 
+    // A disabled view retains no syntax or signatures. Reactivate from the latest
+    // snapshot since any number of edits may have been skipped.
+    public static InlayHintCache? ForSnapshot(InlayHintCache? current, bool enabled, int version, Func<string> readText)
+    {
+        if (!enabled) { return null; }
+        if (current?.Version == version) { return current; }
+
+        var cache = new InlayHintCache();
+        cache.Replace(version, Array.Empty<ParameterHint>(), readText());
+        return cache;
+    }
+
     public static IReadOnlyList<string> ReadCompletionSignatures(JToken? response)
     {
         JArray? items = response as JArray ?? (response as JObject)?["items"] as JArray;

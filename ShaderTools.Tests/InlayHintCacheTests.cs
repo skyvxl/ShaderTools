@@ -10,6 +10,49 @@ public sealed class InlayHintCacheTests
     private static string Text(string arguments) => Header + "f(" + arguments + "\n}";
 
     [Fact]
+    public void DisablingHintsSkipsSnapshotReadsEvenAfterAnActiveSession()
+    {
+        InlayHintCache? current = Ready(Text("3"));
+        for (int version = 1; version <= 20; version++)
+        {
+            current = InlayHintCache.ForSnapshot(current, false, version,
+                () => throw new InvalidOperationException("Disabled hints read a snapshot."));
+            Assert.Null(current);
+        }
+    }
+
+    [Fact]
+    public void ReactivationPicksUpEditsAndDropsTheOldCatalog()
+    {
+        var original = Ready(Text("3"));
+        original.SetExternalSignatures(["float external(float stale);"]);
+        var disabled = InlayHintCache.ForSnapshot(original, false, 1, () => Text("3"));
+        const string latest = "float f(float value, int count);\nexternal(1);\nf(3";
+        var current = InlayHintCache.ForSnapshot(disabled, true, 10, () => latest);
+        Assert.NotNull(current);
+        Assert.Equal(10, current.Version);
+        Assert.NotSame(original.Catalog, current.Catalog);
+        Assert.Equal("value:", Assert.Single(current.Hints).Label);
+        object identity = current.Hints[0].Identity;
+        Edit(current, latest, latest + ", 2");
+        Assert.Equal(new[] { "value:", "count:" }, current.Hints.Select(h => h.Label));
+        Edit(current, latest + ", 2", latest);
+        Assert.Same(identity, Assert.Single(current.Hints).Identity);
+    }
+
+    [Fact]
+    public void RefreshReusesTheActiveSnapshotUnlessTheVersionWasMissed()
+    {
+        var original = Ready(Text("3"));
+        var reused = InlayHintCache.ForSnapshot(original, true, 1,
+            () => throw new InvalidOperationException("An unchanged snapshot was read twice."));
+        Assert.Same(original, reused);
+        var latest = InlayHintCache.ForSnapshot(reused, true, 4, () => Text("3, 2"));
+        Assert.NotNull(latest);
+        Assert.Equal(new[] { "a:", "b:" }, latest.Hints.Select(h => h.Label));
+    }
+
+    [Fact]
     public void FirstArgumentGetsAHintBeforeTheClosingParenthesisExists()
     {
         var cache = new InlayHintCache();

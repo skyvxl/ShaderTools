@@ -76,7 +76,7 @@ namespace ShaderTools.VisualStudio.Editor
         private readonly IClassificationFormatMap formatMap;
         private string documentUri;
         private CancellationTokenSource refreshCancellation;
-        private readonly InlayHintCache cache = new InlayHintCache();
+        private InlayHintCache cache;
         // WPF adornments belong to this view and are only accessed on its UI thread.
         private readonly Dictionary<object, IntraTextAdornmentTag> adornments =
             [];
@@ -97,10 +97,9 @@ namespace ShaderTools.VisualStudio.Editor
             inactiveCode = ownerState.GetInactiveTagger();
             this.documentUri = documentUri;
             this.formatMap = formatMap ?? throw new ArgumentNullException(nameof(formatMap));
-            cache.Clear(buffer.CurrentSnapshot.Version.VersionNumber, buffer.CurrentSnapshot.GetText());
 
             buffer.Changed += OnBufferChanged;
-            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged += RaiseTagsChanged; }
+            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged += OnDisplayChanged; }
             view.Closed += OnViewClosed;
             formatMap.ClassificationFormatMappingChanged += OnFormatMappingChanged;
             ShaderClientReadiness.Register(this);
@@ -122,7 +121,7 @@ namespace ShaderTools.VisualStudio.Editor
             IReadOnlyList<ParameterHint> current;
             lock (gate)
             {
-                if (disposed || cache.Version != snapshot.Version.VersionNumber)
+                if (disposed || cache?.Version != snapshot.Version.VersionNumber)
                 {
                     yield break;
                 }
@@ -193,17 +192,23 @@ namespace ShaderTools.VisualStudio.Editor
 
         private void OnBufferChanged(object sender, TextContentChangedEventArgs e)
         {
-            InlayHintEdit[] edits = e.Changes.Select(change => new InlayHintEdit(
-                change.OldPosition, change.OldLength, change.NewText)).ToArray();
+            // Keep the capturing lambdas out of the disabled path.
+            if (Options.ShaderOptions.Current.EnableInlayHints) { ApplyBufferChanges(e); }
+        }
+
+        private void ApplyBufferChanges(TextContentChangedEventArgs e)
+        {
             bool mapped;
             IReadOnlyList<int> affectedLines;
             lock (gate)
             {
-                if (disposed)
+                if (disposed || cache == null)
                 {
                     return;
                 }
 
+                InlayHintEdit[] edits = e.Changes.Select(change => new InlayHintEdit(
+                    change.OldPosition, change.OldLength, change.NewText)).ToArray();
                 mapped = cache.Version == e.Before.Version.VersionNumber;
                 affectedLines = cache.ApplyEdits(e.Before.Version.VersionNumber,
                     e.After.Version.VersionNumber, edits, e.After.GetText());
@@ -267,46 +272,45 @@ namespace ShaderTools.VisualStudio.Editor
 
         private void OnFormatMappingChanged(object sender, EventArgs e)
         {
-            // Cached adornments still need new font/color properties after a theme change.
-            RaiseTagsChanged();
+            OnDisplayChanged();
+        }
+
+        private void OnDisplayChanged()
+        {
+            if (Options.ShaderOptions.Current.EnableInlayHints) { RaiseTagsChanged(); }
         }
 
         private void ScheduleRefresh(int delayMilliseconds, bool clear = false, bool reloadCatalog = false)
         {
             CancellationTokenSource previousCancellation;
-            CancellationTokenSource currentCancellation = null;
-            ITextSnapshot snapshot = null;
-            long requestGeneration = 0;
-            bool enabled = Options.ShaderOptions.Current.EnableInlayHints;
+            CancellationTokenSource currentCancellation;
+            ITextSnapshot snapshot;
+            long requestGeneration;
+            bool invalidate;
 
             lock (gate)
             {
-                if (disposed)
+                bool enabled = Options.ShaderOptions.Current.EnableInlayHints;
+                if (disposed || (!enabled && cache == null))
                 {
                     return;
                 }
 
-                previousCancellation = refreshCancellation;
-                refreshCancellation = null;
-                if (reloadCatalog) { catalogLoaded = false; }
-                if (clear || !enabled)
-                {
-                    cache.Clear(buffer.CurrentSnapshot.Version.VersionNumber, buffer.CurrentSnapshot.GetText());
-                    catalogLoaded = false;
-                }
-                generation++;
+                snapshot = buffer.CurrentSnapshot;
+                InlayHintCache next = InlayHintCache.ForSnapshot(clear ? null : cache, enabled,
+                    snapshot.Version.VersionNumber, snapshot.GetText);
+                invalidate = !ReferenceEquals(cache, next);
+                cache = next;
+                if (invalidate || reloadCatalog) { catalogLoaded = false; }
 
-                if (enabled)
-                {
-                    currentCancellation = new CancellationTokenSource();
-                    refreshCancellation = currentCancellation;
-                    snapshot = buffer.CurrentSnapshot;
-                    requestGeneration = generation;
-                }
+                previousCancellation = refreshCancellation;
+                currentCancellation = enabled ? new CancellationTokenSource() : null;
+                refreshCancellation = currentCancellation;
+                requestGeneration = ++generation;
             }
 
             Cancel(previousCancellation);
-            if (clear || !enabled)
+            if (invalidate)
             {
                 RaiseTagsChanged();
             }
@@ -335,7 +339,7 @@ namespace ShaderTools.VisualStudio.Editor
                 InlayHintCatalog catalog;
                 lock (gate)
                 {
-                    if (disposed || requestGeneration != generation)
+                    if (disposed || cache == null || requestGeneration != generation)
                     {
                         return;
                     }
@@ -393,7 +397,7 @@ namespace ShaderTools.VisualStudio.Editor
                     lock (gate)
                     {
                         if (disposed || requestGeneration != generation || !Options.ShaderOptions.Current.EnableInlayHints ||
-                            !ReferenceEquals(snapshot, buffer.CurrentSnapshot) || cache.Version != snapshot.Version.VersionNumber ||
+                            !ReferenceEquals(snapshot, buffer.CurrentSnapshot) || cache?.Version != snapshot.Version.VersionNumber ||
                             client != LanguageClient.ShaderLanguageClient.Instance || !client.IsReady ||
                             client.Selection != selection || documentUri != requestUri)
                         {
@@ -551,7 +555,8 @@ namespace ShaderTools.VisualStudio.Editor
 
                     handler = TagsChanged;
                     snapshot = buffer.CurrentSnapshot;
-                    PruneAdornments(cache.Hints);
+                    if (cache == null) { adornments.Clear(); }
+                    else { PruneAdornments(cache.Hints); }
                 }
 
                 handler?.Invoke(this, new SnapshotSpanEventArgs(
@@ -572,7 +577,7 @@ namespace ShaderTools.VisualStudio.Editor
                 ITextSnapshot current;
                 lock (gate)
                 {
-                    if (disposed)
+                    if (disposed || cache == null)
                     {
                         return;
                     }
@@ -618,11 +623,11 @@ namespace ShaderTools.VisualStudio.Editor
                 generation++;
                 cancellation = refreshCancellation;
                 refreshCancellation = null;
-                cache.Clear(buffer.CurrentSnapshot.Version.VersionNumber);
+                cache = null;
             }
 
             buffer.Changed -= OnBufferChanged;
-            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged -= RaiseTagsChanged; }
+            if (inactiveCode != null) { inactiveCode.InactiveRegionsChanged -= OnDisplayChanged; }
             view.Closed -= OnViewClosed;
             formatMap.ClassificationFormatMappingChanged -= OnFormatMappingChanged;
             ShaderClientReadiness.Unregister(this);
