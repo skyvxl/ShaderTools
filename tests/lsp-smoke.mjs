@@ -16,6 +16,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1095,6 +1096,28 @@ async function main() {
     assert.ok(symbols.some(item => item.name === "helper119"));
     console.log(`INFO ${text.split("\n").length} GLSL lines: definition/signature/symbols completed in ${Date.now() - started} ms`);
     closeDocument(largePath);
+  });
+
+  await runTest("definition and hover make progress during a sustained stream of requests", async () => {
+    if (options.serverOnly) throw new SkipTest("request scheduling is provided by the Bridge");
+    const textDocument = { uri: uriFor(featurePath) };
+    let sent = 0;
+    const definition = connection.request("textDocument/definition", {
+      textDocument, position: positionAt(featureText, "sharedColor() +", 2),
+    }).then(result => ({ result, sent }));
+    const hovers = Array.from({ length: 16 }, async (_, index) => {
+      await delay((index + 1) * 90);
+      sent++;
+      const result = await connection.request("textDocument/hover", {
+        textDocument, position: positionAt(featureText, "computeLocal(1.0)", 2),
+      });
+      return { result, sent };
+    });
+    const [target, replies] = await Promise.all([definition, Promise.all(hovers)]);
+    assert.ok(target.sent < hovers.length, "definition waited until hover traffic stopped");
+    assert.ok(replies[4].sent < hovers.length, "hover replies stalled during continuous traffic");
+    assert.ok(locationUris(target.result).some(uri => fileURLToPath(uri).toLowerCase() === sharedPath.toLowerCase()));
+    for (const { result } of replies) assert.match(JSON.stringify(result), /computeLocal/);
   });
 
   await runTest("include inspection uses the analyzed context and current unsaved document", async () => {

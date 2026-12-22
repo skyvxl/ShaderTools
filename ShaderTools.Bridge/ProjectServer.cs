@@ -16,6 +16,8 @@ namespace ShaderTools.Bridge;
 /// <summary>A single official compiler process. Request IDs and configuration belong to this connection.</summary>
 internal sealed class ProjectServer : IDisposable
 {
+    private const int RequestBurstMilliseconds = 40;
+    private const int DrainMilliseconds = 250;
     private readonly Process process;
     private readonly int processId;
     private readonly ProtocolAdapter adapter;
@@ -23,6 +25,8 @@ internal sealed class ProjectServer : IDisposable
     private readonly Action<string> log;
     private readonly Func<ProjectServer, JObject, Task> publish;
     private readonly Action<ProjectServer, Exception> failed;
+    private readonly SemaphoreSlim submission = new SemaphoreSlim(1);
+    private readonly Stopwatch burst = new Stopwatch();
     private readonly SemaphoreSlim writer = new SemaphoreSlim(1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JObject>> pending = new ConcurrentDictionary<int, TaskCompletionSource<JObject>>();
     private readonly CancellationTokenSource stopped = new CancellationTokenSource();
@@ -109,7 +113,6 @@ internal sealed class ProjectServer : IDisposable
         int id = Interlocked.Increment(ref sequence);
         TaskCompletionSource<JObject> reply = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.TryAdd(id, reply)) { throw new InvalidOperationException("Duplicate compiler request ID."); }
-        Volatile.Write(ref latestRequest, reply.Task);
         try
         {
             JObject request = (JObject)message.DeepClone();
@@ -118,26 +121,50 @@ internal sealed class ProjectServer : IDisposable
             // Also bound abandoned upstream requests while other project workers still respond.
             linked.CancelAfter(TimeSpan.FromSeconds(90));
             using var registration = linked.Token.Register(() => reply.TrySetCanceled());
-            await WriteAsync(request, linked.Token).ConfigureAwait(false);
+            await SubmitAsync(request, linked.Token, reply.Task).ConfigureAwait(false);
             return protocol.FromServer((string?)request["method"], await reply.Task.ConfigureAwait(false));
         }
         finally
         {
             pending.TryRemove(id, out _);
-            // Only the pending task is needed to pace edits. Release the reply tree when it completes.
+            // Only the pending task is needed for pacing. Release the reply tree when it completes.
             _ = Interlocked.CompareExchange(ref latestRequest, Task.CompletedTask, reply.Task);
         }
     }
 
-    public async Task WriteAsync(JObject message, CancellationToken token, string? responseTo = null)
+    public Task WriteAsync(JObject message, CancellationToken token) =>
+        message["method"] == null ? SendAsync(message, token) : SubmitAsync(message, token);
+
+    private async Task SubmitAsync(JObject message, CancellationToken token, Task? reply = null)
     {
-        if ((string?)message["method"] == "textDocument/didChange")
+        // Stock shader-sense waits for a quiet input stream before answering. Group
+        // concurrent queries, but don't let later traffic keep extending that window.
+        // Order edits with requests while leaving the pipe free for server callbacks.
+        await submission.WaitAsync(token).ConfigureAwait(false);
+        try
         {
-            // The native scheduler drains incoming edits before interactive queries. Give an
-            // already-submitted query a bounded quiet interval, including during continuous typing.
+            string? method = (string?)message["method"];
             Task preceding = Volatile.Read(ref latestRequest);
-            if (!preceding.IsCompleted) { await Task.WhenAny(preceding, Task.Delay(250, token)).ConfigureAwait(false); }
+            if (!preceding.IsCompleted && method != "shutdown" &&
+                (method == "textDocument/didChange" || burst.ElapsedMilliseconds >= RequestBurstMilliseconds))
+            {
+                await Task.WhenAny(preceding, Task.Delay(DrainMilliseconds, token)).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                preceding = Task.CompletedTask;
+                Volatile.Write(ref latestRequest, preceding);
+            }
+            if (reply != null)
+            {
+                if (preceding.IsCompleted) { burst.Restart(); }
+                Volatile.Write(ref latestRequest, reply);
+            }
+            await SendAsync(message, token).ConfigureAwait(false);
         }
+        finally { submission.Release(); }
+    }
+
+    private async Task SendAsync(JObject message, CancellationToken token, string? responseTo = null)
+    {
         await writer.WaitAsync(token).ConfigureAwait(false);
         try { await LspFraming.WriteAsync(input, protocol.ToServer(message, responseTo), token).ConfigureAwait(false); }
         finally { writer.Release(); }
@@ -176,7 +203,7 @@ internal sealed class ProjectServer : IDisposable
                 }
                 else if (adapter.GetServerRequestResponse(message) is JObject response)
                 {
-                    await WriteAsync(response, stopped.Token, (string?)message["method"]).ConfigureAwait(false);
+                    await SendAsync(response, stopped.Token, (string?)message["method"]).ConfigureAwait(false);
                 }
                 else
                 {
