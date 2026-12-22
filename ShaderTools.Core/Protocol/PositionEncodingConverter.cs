@@ -21,6 +21,7 @@ namespace ShaderTools.Core.Protocol
         private readonly object gate = new object();
         private readonly Dictionary<string, ShaderDocumentSnapshot> openDocuments = new(StringComparer.OrdinalIgnoreCase);
         private long documentGeneration;
+        private bool definitionLinkSupport;
         public long DocumentGeneration { get { lock (gate) { return documentGeneration; } } }
         public int? GetDocumentVersion(string uri)
         {
@@ -60,6 +61,10 @@ namespace ShaderTools.Core.Protocol
 
                 switch (method)
                 {
+                    case "initialize":
+                        definitionLinkSupport = message.SelectToken("params.capabilities.textDocument.definition.linkSupport")
+                            is JValue { Value: true };
+                        return;
                     case "textDocument/didOpen":
                         ProcessDidOpen(message);
                         return;
@@ -560,6 +565,15 @@ namespace ShaderTools.Core.Protocol
                 string? targetText = GetText(targetUri, context);
                 _=TryConvertRange(location["targetRange"] as JObject, targetText, toServer: false, utf8Bytes: utf8Bytes);
                 _=TryConvertRange(location["targetSelectionRange"] as JObject, targetText, toServer: false, utf8Bytes: utf8Bytes);
+                // VS Peek expects Location when linkSupport was omitted. The server
+                // can still return a LocationLink, even for these clients.
+                if (context?.Method == "textDocument/definition" && !definitionLinkSupport &&
+                    targetUri != null && (location["targetSelectionRange"] as JObject ?? location["targetRange"] as JObject) is JObject rangeToShow)
+                {
+                    location.RemoveAll();
+                    location["uri"] = targetUri;
+                    location["range"] = rangeToShow;
+                }
                 return;
             }
 

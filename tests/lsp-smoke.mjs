@@ -1004,6 +1004,12 @@ async function main() {
     });
     const targets = locationUris(response);
     assert.ok(targets.length > 0, "definition returned no locations");
+    if (!options.serverOnly) {
+      for (const location of [response].flat()) {
+        assert.ok(location.uri && location.range?.start, "Peek needs a Location when definition.linkSupport is absent");
+        assert.equal(location.targetUri, undefined);
+      }
+    }
     assert.ok(
       targets.some((target) => decodeURIComponent(target).toLowerCase() === decodeURIComponent(uriFor(sharedPath)).toLowerCase()),
       `definition did not target ${uriFor(sharedPath)}: ${targets.join(", ")}`,

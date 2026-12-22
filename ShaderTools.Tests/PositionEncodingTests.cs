@@ -251,10 +251,17 @@ public sealed class PositionEncodingTests : IDisposable
         Assert.Null(response.SelectToken("result[1].startCharacter"));
     }
 
-    [Fact]
-    public void DefinitionConvertsOriginAgainstSourceAndTargetAgainstDiskFile()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void DefinitionUsesClientLinkSupportAndConvertsTheTargetAgainstDisk(bool? linkSupport)
     {
         var converter = new PositionEncodingConverter();
+        var initialize = JObject.Parse("""{"method":"initialize","params":{"capabilities":{"textDocument":{}}}}""");
+        if (linkSupport.HasValue)
+            initialize.SelectToken("params.capabilities.textDocument")!["definition"] = new JObject { ["linkSupport"] = linkSupport.Value };
+        converter.ProcessClientMessage(initialize);
         var sourcePath = Path.Combine(_root, "source.frag");
         var targetPath = Path.Combine(_root, "shared.glsl");
         File.WriteAllText(targetPath, "x😀target");
@@ -279,6 +286,14 @@ public sealed class PositionEncodingTests : IDisposable
         converter.ProcessServerMessage(response);
 
         Assert.Equal(4, request.SelectToken("params.position.character")!.Value<int>());
+        if (linkSupport != true)
+        {
+            Assert.Equal(targetUri, response.SelectToken("result[0].uri")!.Value<string>());
+            Assert.Equal(3, response.SelectToken("result[0].range.start.character")!.Value<int>());
+            Assert.Equal(9, response.SelectToken("result[0].range.end.character")!.Value<int>());
+            Assert.Null(response.SelectToken("result[0].targetUri"));
+            return;
+        }
         Assert.Equal(2, response.SelectToken("result[0].originSelectionRange.end.character")!.Value<int>());
         Assert.Equal(3, response.SelectToken("result[0].targetRange.end.character")!.Value<int>());
         Assert.Equal(3, response.SelectToken("result[0].targetSelectionRange.start.character")!.Value<int>());
@@ -402,6 +417,7 @@ public sealed class PositionEncodingTests : IDisposable
 
         converter.ProcessClientMessage(DidOpen(sourceUri, "😀known"));
 
+        converter.ProcessClientMessage(JObject.Parse("""{"method":"initialize","params":{"capabilities":{"textDocument":{"definition":{"linkSupport":true}}}}}"""));
         converter.ProcessClientMessage(Request(55, "textDocument/definition", sourceUri));
         var response = JObject.Parse("""
             {
